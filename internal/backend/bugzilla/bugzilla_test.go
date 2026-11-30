@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,5 +404,82 @@ func TestCheckUnauthenticatedUsesVersion(t *testing.T) {
 	}
 	if gotPath != "/rest/version" {
 		t.Errorf("expected /rest/version, got %s", gotPath)
+	}
+}
+
+// With Red Hat's total_matches, the pages after the first are fetched
+// concurrently, and the result keeps the server's order.
+func TestSearchConcurrentPages(t *testing.T) {
+	const serverPage, total = 20, 205
+	var mu sync.Mutex
+	var offsets []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		mu.Lock()
+		offsets = append(offsets, offset)
+		mu.Unlock()
+		var bugs []any
+		for id := offset + 1; id <= min(offset+serverPage, total); id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs, "total_matches": total})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if is.Key != strconv.Itoa(i+1) {
+			t.Fatalf("issue %d has key %s: the server's order was not kept", i, is.Key)
+		}
+	}
+	slices.Sort(offsets)
+	if want := []int{0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200}; !slices.Equal(offsets, want) {
+		t.Errorf("offsets = %v, want %v", offsets, want)
+	}
+	if m := maxInFlight.Load(); m < 2 || m > 4 {
+		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
+	}
+}
+
+// Stock Bugzilla reports no total, so pages must be read one at a time.
+func TestSearchWithoutTotalIsSequential(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(2 * time.Millisecond)
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		var bugs []any
+		for id := offset + 1; id <= min(offset+20, 65); id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 65 {
+		t.Fatalf("expected 65 issues, got %d", len(issues))
+	}
+	if m := maxInFlight.Load(); m != 1 {
+		t.Errorf("max concurrent requests = %d, want 1", m)
 	}
 }

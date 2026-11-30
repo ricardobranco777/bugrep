@@ -21,6 +21,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -29,9 +30,10 @@ func init() {
 
 // Backend is the Bugzilla tracker implementation.
 type Backend struct {
-	name   string
-	client *client
-	login  string // from config `user`; if set, used directly for "me" instead of calling /rest/whoami
+	name    string
+	client  *client
+	login   string // from config `user`; if set, used directly for "me" instead of calling /rest/whoami
+	workers int    // pages fetched at once; see paging.All
 
 	meOnce  sync.Once
 	meLogin string
@@ -56,7 +58,8 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL: strings.TrimSuffix(tc.URL, "/"),
 			apiKey:  apiKey,
 		},
-		login: tc.User,
+		login:   tc.User,
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -130,9 +133,10 @@ const pageSize = 100
 //
 // The page size is only a request: Bugzilla caps `limit` at an admin-set
 // maximum, and bugzilla.redhat.com always answers with 20 bugs whatever limit
-// is asked for. So the loop advances offset by the number of bugs actually
-// received, and treats only an empty page, or reaching the server's
-// total_matches when it sends one, as the end. A short page proves nothing.
+// is asked for. paging.All takes the first page's size as the real one.
+// Red Hat's fork also reports total_matches, which lets the remaining pages
+// be fetched concurrently; stock Bugzilla doesn't, so its pages are read one
+// at a time until an empty page.
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	resolved := q
 	if q.Raw == "" {
@@ -158,30 +162,33 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	}
 	vals.Set("include_fields", strings.Join(bugzillaFields, ","))
 
-	var issues []core.Issue
-	for offset := 0; ; {
+	bugs, err := paging.All(ctx, b.workers, func(ctx context.Context, r paging.Request) (paging.Page[bzBug], error) {
 		pageVals := vals.Clone()
 		pageVals.Set("limit", strconv.Itoa(pageSize))
-		pageVals.Set("offset", strconv.Itoa(offset))
+		pageVals.Set("offset", strconv.Itoa(r.Offset))
 
 		var resp struct {
 			Bugs         []bzBug `json:"bugs"`
 			TotalMatches *int    `json:"total_matches"` // Red Hat's fork only
 		}
 		if err := b.client.getJSON(ctx, "/rest/bug", pageVals, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", withSearchHint(err))
+			return paging.Page[bzBug]{}, err
 		}
-		if len(resp.Bugs) == 0 {
-			return issues, nil
+		total := -1
+		if resp.TotalMatches != nil {
+			total = *resp.TotalMatches
 		}
-		for _, bug := range resp.Bugs {
-			issues = append(issues, b.convertBug(bug))
-		}
-		offset += len(resp.Bugs)
-		if resp.TotalMatches != nil && offset >= *resp.TotalMatches {
-			return issues, nil
-		}
+		return paging.Page[bzBug]{Items: resp.Bugs, Total: total}, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("searching: %w", withSearchHint(err))
 	}
+
+	issues := make([]core.Issue, 0, len(bugs))
+	for _, bug := range bugs {
+		issues = append(issues, b.convertBug(bug))
+	}
+	return issues, nil
 }
 
 // withSearchHint adds advice to the error bugzilla.redhat.com returns for a
