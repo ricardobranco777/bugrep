@@ -193,7 +193,9 @@ func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, er
 			NextPageToken string      `json:"nextPageToken"`
 		}
 		if err := b.client.postJSON(ctx, b.apiBase+"/search/jql", reqBody, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			// Cloud reports no total, so a timeout's partial result has
+			// an unknown total.
+			return core.Partial(ctx, issues, -1, fmt.Errorf("searching: %w", err))
 		}
 		for _, it := range resp.Issues {
 			issues = append(issues, b.convertIssue(it))
@@ -223,14 +225,14 @@ func (b *Backend) searchServer(ctx context.Context, jql string) ([]core.Issue, e
 		}
 		return paging.Page[jiraIssue]{Items: resp.Issues, Total: total}, nil
 	})
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, fmt.Errorf("searching: %w", err)
 	}
 	issues := make([]core.Issue, 0, len(items))
 	for _, it := range items {
 		issues = append(issues, b.convertIssue(it))
 	}
-	return issues, nil
+	return issues, err // err is nil or a timeout's *core.IncompleteError
 }
 
 // pageDone reports whether read items reach total. Jira documents `total` as

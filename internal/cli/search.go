@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -114,14 +115,24 @@ func runSearch(cmd *cobra.Command, text string, f searchFlags) error {
 		return err
 	}
 
-	if len(result.Errors) > 0 {
-		for _, e := range result.Errors {
-			fmt.Fprintln(os.Stderr, "bugrep: warning:", e)
+	for _, e := range result.Incomplete {
+		fmt.Fprintf(os.Stderr, "bugrep: warning: %s (raise --timeout or the tracker's concurrency, or narrow the search)\n", e)
+	}
+	for _, e := range result.Errors {
+		fmt.Fprintln(os.Stderr, "bugrep: warning:", e)
+	}
+	if len(result.Errors) > 0 && len(result.Errors) >= len(names) {
+		return fmt.Errorf("all %d tracker(s) failed", len(names))
+	}
+	if len(result.Errors)+len(result.Incomplete) > 0 {
+		var parts []string
+		if len(result.Errors) > 0 {
+			parts = append(parts, fmt.Sprintf("%d of %d tracker(s) failed", len(result.Errors), len(names)))
 		}
-		if len(result.Errors) >= len(names) {
-			return fmt.Errorf("all %d tracker(s) failed", len(names))
+		if len(result.Incomplete) > 0 {
+			parts = append(parts, fmt.Sprintf("%d of %d tracker(s) returned incomplete results", len(result.Incomplete), len(names)))
 		}
-		return withExitCode(fmt.Errorf("%d of %d tracker(s) failed", len(result.Errors), len(names)), 2)
+		return withExitCode(errors.New(strings.Join(parts, "; ")), 2)
 	}
 	return nil
 }

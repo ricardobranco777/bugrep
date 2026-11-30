@@ -5,6 +5,7 @@ package gitea
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -371,5 +372,52 @@ func TestSearchConcurrentPages(t *testing.T) {
 	}
 	if m := maxInFlight.Load(); m < 2 || m > 4 {
 		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
+	}
+}
+
+// A fan-out search where one repo finishes and another runs out of time
+// returns both repos' issues, with the combined total.
+func TestSearchTimeoutFanOutPartialResults(t *testing.T) {
+	const serverMax = 30
+	b := newTestBackend(t, scope{Repos: []string{"owner/small", "owner/big"}}, func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		switch r.URL.Path {
+		case "/api/v1/repos/owner/small/issues":
+			w.Header().Set("X-Total-Count", "10")
+			var items []issueItem
+			for n := 1; n <= 10; n++ {
+				items = append(items, sampleItem(n, "owner/small"))
+			}
+			writeJSON(t, w, items)
+		case "/api/v1/repos/owner/big/issues":
+			if page > 2 {
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("X-Total-Count", "100")
+			var items []issueItem
+			for n := (page-1)*serverMax + 1; n <= page*serverMax; n++ {
+				items = append(items, sampleItem(n, "owner/big"))
+			}
+			writeJSON(t, w, items)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	})
+	b.workers = 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 10+60 {
+		t.Fatalf("got %d issues, want 70 (all 10 of small, the first 60 of big)", len(issues))
+	}
+	if inc.Total != 110 {
+		t.Errorf("Total = %d, want 10+100", inc.Total)
 	}
 }

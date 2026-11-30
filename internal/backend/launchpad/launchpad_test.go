@@ -5,6 +5,7 @@ package launchpad
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -372,5 +373,33 @@ func TestErrorMessage(t *testing.T) {
 				t.Errorf("errorMessage = %q, must not contain %q", got, c.not)
 			}
 		})
+	}
+}
+
+func TestSearchTimeoutReturnsPartialResults(t *testing.T) {
+	srv := newTestServer(t, func(srv *httptest.Server) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("ws.start") != "" {
+				<-r.Context().Done()
+				return
+			}
+			writeJSON(t, w, map[string]any{
+				"entries":              []any{sampleTask(srv.URL, 1, "New"), sampleTask(srv.URL, 2, "New")},
+				"next_collection_link": srv.URL + "/ubuntu?ws.op=searchTasks&ws.start=2",
+			})
+		}
+	})
+	b := newTestBackend(srv, []string{"ubuntu"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 2 || inc.Total != -1 {
+		t.Fatalf("got %d issues, Total %d, want 2 and unknown", len(issues), inc.Total)
 	}
 }

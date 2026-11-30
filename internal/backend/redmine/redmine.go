@@ -150,7 +150,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 		}
 		return paging.Page[redmineIssue]{Items: resp.Issues, Total: resp.TotalCount}, nil
 	})
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, fmt.Errorf("searching: %w", err)
 	}
 
@@ -158,7 +158,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	for _, it := range items {
 		issues = append(issues, b.convertIssue(it, filterState, closedSet))
 	}
-	return issues, nil
+	return issues, err // err is nil or a timeout's *core.IncompleteError
 }
 
 // Get fetches a single issue by its numeric id. Unlike the other backends,

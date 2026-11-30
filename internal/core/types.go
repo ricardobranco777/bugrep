@@ -114,6 +114,9 @@ type Backend interface {
 	// Type is the backend type, e.g. "bugzilla".
 	Type() string
 
+	// Search returns every issue matching q. When the context deadline
+	// (the per-tracker timeout) expires after some results were read, it
+	// returns those results together with an *IncompleteError.
 	Search(ctx context.Context, q Query) ([]Issue, error)
 	Get(ctx context.Context, key string, withComments bool) (*Issue, error)
 

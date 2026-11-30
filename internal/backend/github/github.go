@@ -108,6 +108,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	sortParam, orderParam := sortParams(q.Sort)
 
 	var issues []core.Issue
+	total := -1 // matches GitHub will return, known after the first page
 	for page := 1; (page-1)*searchPageSize < searchHardCap; page++ {
 		vals := url.Values{}
 		vals.Set("q", queryStr)
@@ -124,8 +125,9 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 		}
 		var sr searchResponse
 		if err := b.client.do(req, &sr); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			return core.Partial(ctx, issues, total, fmt.Errorf("searching: %w", err))
 		}
+		total = min(sr.TotalCount, searchHardCap)
 
 		for _, item := range sr.Items {
 			if item.PullRequest != nil {

@@ -14,6 +14,8 @@ package paging
 import (
 	"context"
 	"sync"
+
+	"github.com/ricardobranco777/bugrep/internal/core"
 )
 
 // DefaultWorkers is the number of pages fetched at once from one tracker
@@ -56,8 +58,10 @@ type Fetch[T any] func(ctx context.Context, r Request) (Page[T], error)
 //   - otherwise it reads the remaining pages one after another until an
 //     empty page, because a short page doesn't prove that it's the last.
 //
-// The first error cancels the requests still running and is returned
-// without any items.
+// The first error cancels the requests still running. If ctx's deadline
+// expired (the per-tracker timeout) after the first page, All returns the
+// items of the pages read without a gap from the start, with a
+// *core.IncompleteError; otherwise it returns only the error.
 func All[T any](ctx context.Context, workers int, fetch Fetch[T]) ([]T, error) {
 	first, err := fetch(ctx, Request{})
 	if err != nil {
@@ -73,15 +77,18 @@ func All[T any](ctx context.Context, workers int, fetch Fetch[T]) ([]T, error) {
 
 	pages := (first.Total + size - 1) / size
 	rest, err := fetchRange(ctx, 1, pages, size, max(workers, 1), fetch)
-	if err != nil {
-		return nil, err
-	}
 
 	all := first.Items
 	total := first.Total
 	for _, p := range rest {
+		if !p.done {
+			break // keep only the pages read without a gap from the start
+		}
 		all = append(all, p.Items...)
 		total = max(total, p.Total)
+	}
+	if err != nil {
+		return incomplete(ctx, all, total, err)
 	}
 
 	// Matches added while the pages were being fetched push later items
@@ -89,7 +96,7 @@ func All[T any](ctx context.Context, workers int, fetch Fetch[T]) ([]T, error) {
 	for i := pages; i*size < total; i++ {
 		p, err := fetch(ctx, Request{Index: i, Offset: i * size})
 		if err != nil {
-			return nil, err
+			return incomplete(ctx, all, total, err)
 		}
 		if len(p.Items) == 0 {
 			break
@@ -100,36 +107,56 @@ func All[T any](ctx context.Context, workers int, fetch Fetch[T]) ([]T, error) {
 	return all, nil
 }
 
+// incomplete returns items with a *core.IncompleteError when err happened
+// because ctx's deadline expired, and only err otherwise.
+func incomplete[T any](ctx context.Context, items []T, total int, err error) ([]T, error) {
+	if !core.TimedOut(ctx) {
+		return nil, err
+	}
+	return items, &core.IncompleteError{Fetched: len(items), Total: total, Err: err}
+}
+
 // sequential reads the pages after first one at a time, advancing the
 // offset by the number of items actually received, until an empty page or a
 // reported total is reached.
 func sequential[T any](ctx context.Context, first Page[T], fetch Fetch[T]) ([]T, error) {
 	all := first.Items
+	total := -1
 	for i := 1; ; i++ {
 		p, err := fetch(ctx, Request{Index: i, Offset: len(all)})
 		if err != nil {
-			return nil, err
+			return incomplete(ctx, all, total, err)
 		}
 		if len(p.Items) == 0 {
 			return all, nil
 		}
 		all = append(all, p.Items...)
-		if p.Total >= 0 && len(all) >= p.Total {
-			return all, nil
+		if p.Total >= 0 {
+			total = p.Total
+			if len(all) >= total {
+				return all, nil
+			}
 		}
 	}
 }
 
+// fetched is a page and whether it was read.
+type fetched[T any] struct {
+	Page[T]
+	done bool
+}
+
 // fetchRange fetches pages [from, to) with a pool of workers and returns
-// them in page order.
-func fetchRange[T any](ctx context.Context, from, to, size, workers int, fetch Fetch[T]) ([]Page[T], error) {
+// them in page order. On error the pages read so far are still returned,
+// marked done.
+func fetchRange[T any](ctx context.Context, from, to, size, workers int, fetch Fetch[T]) ([]fetched[T], error) {
 	if from >= to {
 		return nil, nil
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	pages := make([]Page[T], to-from)
+	pages := make([]fetched[T], to-from)
 	next := make(chan int)
 	var wg sync.WaitGroup
 	for range min(workers, to-from) {
@@ -140,7 +167,7 @@ func fetchRange[T any](ctx context.Context, from, to, size, workers int, fetch F
 					cancel(err) // only the first cause is kept
 					return
 				}
-				pages[i-from] = p
+				pages[i-from] = fetched[T]{Page: p, done: true}
 			}
 		})
 	}
@@ -156,8 +183,5 @@ feed:
 	close(next)
 	wg.Wait()
 
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
-	}
-	return pages, nil
+	return pages, context.Cause(ctx)
 }

@@ -7,6 +7,7 @@ package gitea
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -150,9 +151,17 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 
 	var allIssues []core.Issue
 	var failed int
+	var tally core.Tally
 	for _, o := range outcomes {
-		if o.err != nil {
+		var inc *core.IncompleteError
+		switch {
+		case o.err == nil:
+			tally.Complete(len(o.issues))
+		case errors.As(o.err, &inc):
+			tally.Partial(inc) // ran out of time: keep what it read
+		default:
 			failed++
+			tally.Failed(ctx, o.err)
 			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %s %s: %v\n", b.name, o.target.kind, o.target.id, o.err)
 			continue
 		}
@@ -161,7 +170,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	if failed == len(targets) {
 		return nil, fmt.Errorf("all %d configured org(s)/repo(s) failed", len(targets))
 	}
-	return allIssues, nil
+	return allIssues, tally.Err()
 }
 
 func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) ([]core.Issue, error) {
@@ -191,10 +200,10 @@ func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) 
 	}
 
 	items, err := fetchPages[issueItem](ctx, b.client, b.workers, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), vals)
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, err
 	}
-	return b.issuesFromItems(items), nil
+	return b.issuesFromItems(items), err // err is nil or a timeout's *core.IncompleteError
 }
 
 func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]core.Issue, error) {
@@ -208,10 +217,10 @@ func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]co
 	vals.Set("owner", org)
 
 	items, err := fetchPages[issueItem](ctx, b.client, b.workers, "/repos/issues/search", vals)
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, err
 	}
-	return b.issuesFromItems(items), nil
+	return b.issuesFromItems(items), err // err is nil or a timeout's *core.IncompleteError
 }
 
 // issuesFromItems converts API items to issues, dropping pull requests.

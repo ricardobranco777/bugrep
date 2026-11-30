@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ricardobranco777/bugrep/internal/core"
 )
 
 // fakeServer serves the integers 1..total like an offset-based API that
@@ -305,5 +307,123 @@ func TestAllParentContextCancelled(t *testing.T) {
 	_, err := All(ctx, 4, fetch)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+// slowFrom serves pages of 10 items, total 100, and blocks on pages >= slow
+// until the context ends. Pages listed in fastAfter are served immediately
+// even though they come after the slow one, to leave a gap.
+func slowFrom(slow int, fastAfter ...int) Fetch[int] {
+	return func(ctx context.Context, r Request) (Page[int], error) {
+		if r.Index >= slow && !slices.Contains(fastAfter, r.Index) {
+			<-ctx.Done()
+			return Page[int]{}, ctx.Err()
+		}
+		var items []int
+		for v := r.Offset + 1; v <= min(r.Offset+10, 100); v++ {
+			items = append(items, v)
+		}
+		return Page[int]{Items: items, Total: 100}, nil
+	}
+}
+
+func TestAllTimeoutKeepsGapFreePrefix(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	// Pages 0-3 succeed, page 4 hangs, pages 5 and 6 succeed: 5 and 6 must
+	// be dropped because page 4 is missing.
+	got, err := All(ctx, 8, slowFrom(4, 5, 6))
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the incomplete error should wrap the deadline: %v", err)
+	}
+	if !slices.Equal(got, seq(40)) {
+		t.Fatalf("got %v, want 1..40", got)
+	}
+	if inc.Fetched != 40 || inc.Total != 100 {
+		t.Errorf("Fetched/Total = %d/%d, want 40/100", inc.Fetched, inc.Total)
+	}
+}
+
+func TestAllTimeoutSequential(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	fetch := func(ctx context.Context, r Request) (Page[int], error) {
+		if r.Index >= 3 {
+			<-ctx.Done()
+			return Page[int]{}, ctx.Err()
+		}
+		return Page[int]{Items: seq(10), Total: -1}, nil
+	}
+	got, err := All(ctx, 4, fetch)
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(got) != 30 || inc.Fetched != 30 || inc.Total != -1 {
+		t.Errorf("got %d items, Fetched/Total = %d/%d, want 30, 30/-1", len(got), inc.Fetched, inc.Total)
+	}
+}
+
+func TestAllTimeoutOnFirstPageIsAPlainError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	got, err := All(ctx, 4, slowFrom(0))
+	var inc *core.IncompleteError
+	if errors.As(err, &inc) || !errors.Is(err, context.DeadlineExceeded) || got != nil {
+		t.Fatalf("got %v, err %v: with nothing read the timeout is a plain error", got, err)
+	}
+}
+
+func TestAllTimeoutInTailPhase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	var calls atomic.Int32
+	fetch := func(ctx context.Context, r Request) (Page[int], error) {
+		total := 30
+		if calls.Add(1) > 1 {
+			total = 60 // grew, so pages 3-5 are read after the concurrent phase
+		}
+		if r.Index >= 4 {
+			<-ctx.Done()
+			return Page[int]{}, ctx.Err()
+		}
+		var items []int
+		for v := r.Offset + 1; v <= min(r.Offset+10, total); v++ {
+			items = append(items, v)
+		}
+		return Page[int]{Items: items, Total: total}, nil
+	}
+	got, err := All(ctx, 4, fetch)
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if !slices.Equal(got, seq(40)) || inc.Total != 60 {
+		t.Errorf("got %d items, Total %d, want 40 items of 60", len(got), inc.Total)
+	}
+}
+
+// A cancelled context (Ctrl-C) is not a timeout: no partial result.
+func TestAllCancelIsNotIncomplete(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	fetch := func(ctx context.Context, r Request) (Page[int], error) {
+		if r.Index == 3 {
+			cancel()
+		}
+		if r.Index >= 3 {
+			<-ctx.Done()
+			return Page[int]{}, ctx.Err()
+		}
+		return Page[int]{Items: seq(10), Total: 100}, nil
+	}
+	got, err := All(ctx, 1, fetch)
+	var inc *core.IncompleteError
+	if errors.As(err, &inc) || got != nil {
+		t.Fatalf("got %d items, err %v: cancellation must not produce a partial result", len(got), err)
 	}
 }

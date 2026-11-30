@@ -180,7 +180,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 		}
 		return paging.Page[bzBug]{Items: resp.Bugs, Total: total}, nil
 	})
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, fmt.Errorf("searching: %w", withSearchHint(err))
 	}
 
@@ -188,7 +188,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	for _, bug := range bugs {
 		issues = append(issues, b.convertBug(bug))
 	}
-	return issues, nil
+	return issues, err // err is nil or a timeout's *core.IncompleteError
 }
 
 // withSearchHint adds advice to the error bugzilla.redhat.com returns for a

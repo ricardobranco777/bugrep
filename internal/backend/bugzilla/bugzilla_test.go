@@ -3,7 +3,9 @@
 package bugzilla
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -481,5 +483,36 @@ func TestSearchWithoutTotalIsSequential(t *testing.T) {
 	}
 	if m := maxInFlight.Load(); m != 1 {
 		t.Errorf("max concurrent requests = %d, want 1", m)
+	}
+}
+
+// When the per-tracker timeout expires mid-search, the bugs read so far are
+// returned with an IncompleteError rather than thrown away.
+func TestSearchTimeoutReturnsPartialResults(t *testing.T) {
+	const serverPage, total = 20, 100
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if offset >= 60 {
+			<-r.Context().Done() // too slow: the client gives up
+			return
+		}
+		var bugs []any
+		for id := offset + 1; id <= offset+serverPage; id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs, "total_matches": total})
+	})
+	b.workers = 1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 60 || inc.Total != total {
+		t.Fatalf("got %d issues of %d, want 60 of %d", len(issues), inc.Total, total)
 	}
 }

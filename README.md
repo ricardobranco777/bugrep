@@ -121,9 +121,13 @@ Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center. Jira Cloud,
 GitHub and Launchpad, and Bugzilla instances that don't report a total, read
 one page at a time.
 
-`--timeout` limits the whole search on each tracker, not each request. Red
-Hat's Bugzilla returns only 20 bugs per page, so a broad search there may
-need a higher `concurrency`, a longer `--timeout`, or a narrower query.
+`--timeout` limits the whole search on each tracker, not each request. When
+it runs out after some results were read, bugrep prints those results, warns
+how many of the matches it got (e.g. `rhbz: incomplete: timed out after 500
+of 915 results`), and exits with status 2. With the default `--sort updated`
+the results kept are the most recently updated ones. Red Hat's Bugzilla
+returns only 20 bugs per page, so a broad search there may need a higher
+`concurrency`, a longer `--timeout`, or a narrower query.
 
 ### Credentials
 

@@ -3,7 +3,9 @@
 package jira
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -523,5 +525,59 @@ func TestSearchServerConcurrentPages(t *testing.T) {
 	}
 	if m := maxInFlight.Load(); m < 2 || m > 4 {
 		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
+	}
+}
+
+// Cloud pages are a token chain with no total: a timeout keeps the pages
+// read so far, with an unknown total.
+func TestSearchCloudTimeoutReturnsPartialResults(t *testing.T) {
+	b := newTestBackend(t, "cloud", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, hasToken := body["nextPageToken"]; hasToken {
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(t, w, map[string]any{"issues": []any{rawIssue("PROJ-1", "a"), rawIssue("PROJ-2", "b")}, "nextPageToken": "p2"})
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{Raw: "project = PROJ"})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 2 || inc.Total != -1 {
+		t.Fatalf("got %d issues, Total %d, want 2 and unknown", len(issues), inc.Total)
+	}
+}
+
+func TestSearchServerTimeoutReturnsPartialResults(t *testing.T) {
+	b := newTestBackend(t, "server", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		startAt := int(body["startAt"].(float64))
+		if startAt >= 4 {
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(t, w, map[string]any{"total": 10, "issues": []any{
+			rawIssue("PROJ-"+strconv.Itoa(startAt+1), "a"), rawIssue("PROJ-"+strconv.Itoa(startAt+2), "b"),
+		}})
+	})
+	b.workers = 1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 4 || inc.Total != 10 {
+		t.Fatalf("got %d issues of %d, want 4 of 10", len(issues), inc.Total)
 	}
 }

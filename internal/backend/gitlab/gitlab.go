@@ -6,6 +6,7 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -184,9 +185,17 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 
 	var allIssues []core.Issue
 	var failed int
+	var tally core.Tally
 	for _, o := range outcomes {
-		if o.err != nil {
+		var inc *core.IncompleteError
+		switch {
+		case o.err == nil:
+			tally.Complete(len(o.issues))
+		case errors.As(o.err, &inc):
+			tally.Partial(inc) // ran out of time: keep what it read
+		default:
 			failed++
+			tally.Failed(ctx, o.err)
 			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %s %s: %v\n", b.name, o.target.kind, o.target.id, o.err)
 			continue
 		}
@@ -195,7 +204,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	if failed == len(targets) {
 		return nil, fmt.Errorf("all %d configured group(s)/project(s) failed", len(targets))
 	}
-	return allIssues, nil
+	return allIssues, tally.Err()
 }
 
 func (b *Backend) fetchIssues(ctx context.Context, tg target, vals url.Values) ([]core.Issue, error) {
@@ -205,14 +214,14 @@ func (b *Backend) fetchIssues(ctx context.Context, tg target, vals url.Values) (
 	}
 	path := fmt.Sprintf("/api/v4/%ss/%s/issues", tg.kind, url.PathEscape(tg.id))
 	items, err := fetchPages[issueItem](ctx, b.client, b.workers, path, vals)
-	if err != nil {
+	if err != nil && !core.IsIncomplete(err) {
 		return nil, err
 	}
 	issues := make([]core.Issue, 0, len(items))
 	for _, it := range items {
 		issues = append(issues, convertItem(b.name, it))
 	}
-	return issues, nil
+	return issues, err // err is nil or a timeout's *core.IncompleteError
 }
 
 // fetchPages reads every page of a list endpoint with paging.All: pages are

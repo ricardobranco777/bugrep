@@ -31,6 +31,9 @@ func (f *fakeBackend) Search(ctx context.Context, q core.Query) ([]core.Issue, e
 		}
 	}
 	if f.err != nil {
+		if core.IsIncomplete(f.err) {
+			return f.issues, f.err // a partial result, like a backend that timed out
+		}
 		return nil, f.err
 	}
 	return f.issues, nil
@@ -100,5 +103,35 @@ func TestSortByPriority(t *testing.T) {
 	sortIssues(issues, core.SortPriority)
 	if issues[0].Key != "2" {
 		t.Errorf("expected P1 issue first, got %+v", issues)
+	}
+}
+
+func TestRunKeepsIncompleteResults(t *testing.T) {
+	now := time.Now()
+	complete := &fakeBackend{name: "a", issues: []core.Issue{issueAt("a", "1", now)}}
+	partial := &fakeBackend{
+		name:   "b",
+		issues: []core.Issue{issueAt("b", "2", now.Add(-time.Hour)), issueAt("b", "3", now.Add(-2*time.Hour))},
+		err:    &core.IncompleteError{Total: 10, Err: context.DeadlineExceeded},
+	}
+	failed := &fakeBackend{name: "c", err: errors.New("boom")}
+
+	res := Run(context.Background(), []core.Backend{complete, partial, failed}, core.Query{Sort: core.SortUpdated}, time.Second)
+
+	if len(res.Issues) != 3 {
+		t.Fatalf("expected the complete and the partial results (3 issues), got %d", len(res.Issues))
+	}
+	if len(res.Incomplete) != 1 || res.Incomplete[0].Tracker != "b" {
+		t.Fatalf("expected tracker b in Incomplete, got %v", res.Incomplete)
+	}
+	if len(res.Errors) != 1 || res.Errors[0].Tracker != "c" {
+		t.Fatalf("expected only tracker c in Errors, got %v", res.Errors)
+	}
+	var inc *core.IncompleteError
+	if !errors.As(res.Incomplete[0].Err, &inc) || inc.Fetched != 2 || inc.Total != 10 {
+		t.Fatalf("expected Fetched=2 Total=10, got %+v", res.Incomplete[0].Err)
+	}
+	if got := res.Incomplete[0].Error(); got != "b: incomplete: timed out after 2 of 10 results" {
+		t.Errorf("message = %q", got)
 	}
 }
