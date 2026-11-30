@@ -48,7 +48,17 @@ func TestBuildQuery(t *testing.T) {
 		{
 			name: "sort updated",
 			q:    core.Query{Sort: core.SortUpdated},
-			want: map[string]string{"order": "delta_ts DESC"},
+			want: map[string]string{"order": "changeddate DESC"},
+		},
+		{
+			name: "sort created",
+			q:    core.Query{Sort: core.SortCreated},
+			want: map[string]string{"order": "opendate DESC"},
+		},
+		{
+			name: "sort priority, highest first",
+			q:    core.Query{Sort: core.SortPriority},
+			want: map[string]string{"order": "priority"},
 		},
 	}
 
