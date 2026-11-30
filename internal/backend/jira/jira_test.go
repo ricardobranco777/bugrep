@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -404,5 +406,70 @@ func TestSearchServerEmptyResultIsNotValidated(t *testing.T) {
 	})
 	if _, err := b.Search(t.Context(), core.Query{Raw: "foo = bar"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Jira may omit "total"; the search must then run until an empty page rather
+// than stop after the first one.
+func TestSearchServerWithoutTotal(t *testing.T) {
+	var starts []int
+	b := newTestBackend(t, "server", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		startAt := int(body["startAt"].(float64))
+		starts = append(starts, startAt)
+		var issues []any
+		if startAt < 3 { // the server returns one issue per page
+			issues = append(issues, rawIssue("PROJ-"+strconv.Itoa(startAt+1), "issue"))
+		}
+		writeJSON(t, w, map[string]any{"issues": issues})
+	})
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 3 {
+		t.Fatalf("expected 3 issues, got %d", len(issues))
+	}
+	if !slices.Equal(starts, []int{0, 1, 2, 3}) {
+		t.Fatalf("startAt sequence = %v, want [0 1 2 3]", starts)
+	}
+}
+
+func TestGetCommentsWithoutTotal(t *testing.T) {
+	b := newTestBackend(t, "server", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/comment"):
+			startAt, _ := strconv.Atoi(r.URL.Query().Get("startAt"))
+			var comments []any
+			if startAt < 2 {
+				comments = append(comments, map[string]any{"author": map[string]any{"displayName": "Bob"}, "body": "c" + strconv.Itoa(startAt), "created": "2026-01-02T00:00:00.000+0000"})
+			}
+			writeJSON(t, w, map[string]any{"comments": comments})
+		default:
+			writeJSON(t, w, rawIssue("PROJ-1", "x"))
+		}
+	})
+	issue, err := b.Get(t.Context(), "PROJ-1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issue.Comments) != 2 {
+		t.Fatalf("expected 2 comments, got %d", len(issue.Comments))
+	}
+}
+
+func TestPageDone(t *testing.T) {
+	cases := []struct {
+		read, total int
+		want        bool
+	}{
+		{0, 0, false}, {10, 0, false}, {5, 10, false}, {10, 10, true}, {11, 10, true},
+	}
+	for _, c := range cases {
+		if got := pageDone(c.read, c.total); got != c.want {
+			t.Errorf("pageDone(%d, %d) = %v, want %v", c.read, c.total, got, c.want)
+		}
 	}
 }

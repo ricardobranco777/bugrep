@@ -216,10 +216,18 @@ func (b *Backend) searchServer(ctx context.Context, jql string) ([]core.Issue, e
 			issues = append(issues, b.convertIssue(it))
 		}
 		startAt += len(resp.Issues)
-		if len(resp.Issues) == 0 || startAt >= resp.Total {
+		if len(resp.Issues) == 0 || pageDone(startAt, resp.Total) {
 			return issues, nil
 		}
 	}
+}
+
+// pageDone reports whether read items reach total. Jira documents `total` as
+// optional (it can be left out when expensive to compute), and an absent
+// total decodes as 0, which must not be mistaken for "nothing more to read":
+// without a usable total only an empty page ends the loop.
+func pageDone(read, total int) bool {
+	return total > 0 && read >= total
 }
 
 // Get fetches a single issue by its native key, e.g. "PROJ-123".
@@ -261,7 +269,7 @@ func (b *Backend) getComments(ctx context.Context, key string) ([]core.Comment, 
 			comments = append(comments, core.Comment{Author: c.Author.name(), Created: c.Created.Time(), Body: string(c.Body)})
 		}
 		startAt += len(resp.Comments)
-		if len(resp.Comments) == 0 || startAt >= resp.Total {
+		if len(resp.Comments) == 0 || pageDone(startAt, resp.Total) {
 			return comments, nil
 		}
 	}
