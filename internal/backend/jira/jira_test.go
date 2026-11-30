@@ -293,3 +293,116 @@ func TestBuildAuthHeader(t *testing.T) {
 		})
 	}
 }
+
+// cloudValidationBackend answers /search/jql with an empty list and
+// /jql/parse with parse (or the given status when status != 0).
+func cloudValidationBackend(t *testing.T, parse any, status int, parseCalls *int) *Backend {
+	t.Helper()
+	return newTestBackend(t, "cloud", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/api/3/search/jql":
+			writeJSON(t, w, map[string]any{"issues": []any{}, "isLast": true})
+		case "/rest/api/3/jql/parse":
+			*parseCalls++
+			if r.URL.Query().Get("validation") != "strict" {
+				t.Errorf("expected validation=strict, got %q", r.URL.RawQuery)
+			}
+			var body struct {
+				Queries []string `json:"queries"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Queries) != 1 || body.Queries[0] != "foo = bar" {
+				t.Errorf("unexpected parse body: %+v", body)
+			}
+			if status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+			writeJSON(t, w, parse)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	})
+}
+
+func TestSearchCloudEmptyResultInvalidJQLIsAnError(t *testing.T) {
+	var parseCalls int
+	b := cloudValidationBackend(t, map[string]any{"queries": []any{map[string]any{
+		"query":  "foo = bar",
+		"errors": []string{"Field 'foo' does not exist or this field cannot be viewed by anonymous users."},
+	}}}, 0, &parseCalls)
+
+	_, err := b.Search(t.Context(), core.Query{Raw: "foo = bar"})
+	if err == nil {
+		t.Fatal("expected an error for invalid JQL, got an empty result")
+	}
+	if !strings.Contains(err.Error(), "Field 'foo' does not exist") {
+		t.Errorf("error should carry Jira's message, got: %v", err)
+	}
+	if parseCalls != 1 {
+		t.Errorf("expected 1 parse call, got %d", parseCalls)
+	}
+}
+
+func TestSearchCloudEmptyResultValidJQLStaysEmpty(t *testing.T) {
+	var parseCalls int
+	b := cloudValidationBackend(t, map[string]any{"queries": []any{map[string]any{"query": "foo = bar"}}}, 0, &parseCalls)
+
+	issues, err := b.Search(t.Context(), core.Query{Raw: "foo = bar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("expected no issues, got %d", len(issues))
+	}
+}
+
+func TestSearchCloudValidationFailureIsBestEffort(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError} {
+		var parseCalls int
+		b := cloudValidationBackend(t, nil, status, &parseCalls)
+		issues, err := b.Search(t.Context(), core.Query{Raw: "foo = bar"})
+		if err != nil {
+			t.Errorf("status %d: a failing parse call must not fail the search, got %v", status, err)
+		}
+		if len(issues) != 0 {
+			t.Errorf("status %d: expected no issues, got %d", status, len(issues))
+		}
+	}
+}
+
+func TestSearchCloudNonEmptyResultSkipsValidation(t *testing.T) {
+	b := newTestBackend(t, "cloud", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/3/search/jql" {
+			t.Fatalf("unexpected path %s: validation should only run for empty results", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{"issues": []any{rawIssue("PROJ-1", "x")}, "isLast": true})
+	})
+	if _, err := b.Search(t.Context(), core.Query{Raw: "project = PROJ"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSearchCloudEmptyJQLIsNotValidated(t *testing.T) {
+	b := newTestBackend(t, "cloud", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/3/search/jql" {
+			t.Fatalf("unexpected path %s: an empty JQL has nothing to validate", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{"issues": []any{}, "isLast": true})
+	})
+	if _, err := b.Search(t.Context(), core.Query{State: core.StateAll}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSearchServerEmptyResultIsNotValidated(t *testing.T) {
+	b := newTestBackend(t, "server", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/api/2/search" {
+			t.Fatalf("unexpected path %s: Server/DC reports invalid JQL as a 400 itself", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{"total": 0, "issues": []any{}})
+	})
+	if _, err := b.Search(t.Context(), core.Query{Raw: "foo = bar"}); err != nil {
+		t.Fatal(err)
+	}
+}

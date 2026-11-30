@@ -137,9 +137,41 @@ const pageSize = 100
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	jql := buildJQL(q)
 	if b.flavor == "cloud" {
-		return b.searchCloud(ctx, jql)
+		issues, err := b.searchCloud(ctx, jql)
+		if err == nil && len(issues) == 0 {
+			// Cloud answers an invalid query (unknown field, unknown
+			// project or status value, bad sort field) with 200 and an
+			// empty list, which looks the same as "nothing matches".
+			if verr := b.validateJQL(ctx, jql); verr != nil {
+				return nil, verr
+			}
+		}
+		return issues, err
 	}
 	return b.searchServer(ctx, jql)
+}
+
+// validateJQL asks Cloud's /jql/parse endpoint whether jql is valid and
+// returns Jira's own error messages when it is not. It is best effort: if
+// the parse call itself fails (no permission, endpoint missing, network),
+// it returns nil and the caller keeps the empty result.
+func (b *Backend) validateJQL(ctx context.Context, jql string) error {
+	if strings.TrimSpace(jql) == "" {
+		return nil
+	}
+	var resp struct {
+		Queries []struct {
+			Errors []string `json:"errors"`
+		} `json:"queries"`
+	}
+	body := map[string]any{"queries": []string{jql}}
+	if err := b.client.postJSON(ctx, b.apiBase+"/jql/parse?validation=strict", body, &resp); err != nil {
+		return nil
+	}
+	if len(resp.Queries) == 0 || len(resp.Queries[0].Errors) == 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid JQL %q: %s", jql, strings.Join(resp.Queries[0].Errors, "; "))
 }
 
 func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, error) {
