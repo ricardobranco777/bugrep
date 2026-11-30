@@ -5,6 +5,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -218,5 +219,31 @@ func TestRateLimitError(t *testing.T) {
 	err := b.Check(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "rate limit exceeded") {
 		t.Fatalf("expected rate limit error, got %v", err)
+	}
+}
+
+func TestSearchTimeoutReturnsPartialResults(t *testing.T) {
+	b, _ := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "1" {
+			<-r.Context().Done()
+			return
+		}
+		items := make([]issueItem, searchPageSize)
+		for i := range items {
+			items[i] = issueItem{Number: i + 1, State: "open", RepositoryURL: "https://api.github.com/repos/owner/repo"}
+		}
+		writeJSON(t, w, searchResponse{TotalCount: 250, Items: items})
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != searchPageSize || inc.Total != 250 {
+		t.Fatalf("got %d issues of %d, want %d of 250", len(issues), inc.Total, searchPageSize)
 	}
 }

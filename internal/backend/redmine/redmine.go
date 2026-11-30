@@ -16,6 +16,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -24,8 +25,9 @@ func init() {
 
 // Backend is the Redmine tracker implementation.
 type Backend struct {
-	name   string
-	client *client
+	name    string
+	client  *client
+	workers int // pages fetched at once; see paging.All
 
 	statusOnce     sync.Once
 	closedStatuses map[int]bool // status id -> is_closed, from /issue_statuses.json
@@ -50,6 +52,7 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL: strings.TrimSuffix(tc.URL, "/"),
 			apiKey:  apiKey,
 		},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -113,8 +116,9 @@ func (b *Backend) resolveClosedStatuses(ctx context.Context) (map[int]bool, erro
 
 const pageSize = 100
 
-// Search runs q against /issues.json, paginating with limit/offset using
-// the response's total_count.
+// Search runs q against /issues.json, paginating with limit/offset. Redmine
+// always reports total_count, so the pages after the first are fetched
+// concurrently (see paging.All).
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	vals, err := buildQuery(q)
 	if err != nil {
@@ -132,26 +136,29 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 		closedSet, _ = b.resolveClosedStatuses(ctx) // best-effort
 	}
 
-	var issues []core.Issue
-	for offset := 0; ; offset += pageSize {
+	items, err := paging.All(ctx, b.workers, func(ctx context.Context, r paging.Request) (paging.Page[redmineIssue], error) {
 		pageVals := vals.Clone()
 		pageVals.Set("limit", strconv.Itoa(pageSize))
-		pageVals.Set("offset", strconv.Itoa(offset))
+		pageVals.Set("offset", strconv.Itoa(r.Offset))
 
 		var resp struct {
 			Issues     []redmineIssue `json:"issues"`
 			TotalCount int            `json:"total_count"`
 		}
 		if err := b.client.getJSON(ctx, "/issues.json", pageVals, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			return paging.Page[redmineIssue]{}, err
 		}
-		for _, it := range resp.Issues {
-			issues = append(issues, b.convertIssue(it, filterState, closedSet))
-		}
-		if offset+len(resp.Issues) >= resp.TotalCount || len(resp.Issues) == 0 {
-			return issues, nil
-		}
+		return paging.Page[redmineIssue]{Items: resp.Issues, Total: resp.TotalCount}, nil
+	})
+	if err != nil && !core.IsIncomplete(err) {
+		return nil, fmt.Errorf("searching: %w", err)
 	}
+
+	issues := make([]core.Issue, 0, len(items))
+	for _, it := range items {
+		issues = append(issues, b.convertIssue(it, filterState, closedSet))
+	}
+	return issues, err // err is nil or a timeout's *core.IncompleteError
 }
 
 // Get fetches a single issue by its numeric id. Unlike the other backends,

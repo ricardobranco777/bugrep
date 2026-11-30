@@ -15,6 +15,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/zalando/go-keyring"
+
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 // keyringGet is a package variable (rather than a direct call to
@@ -60,6 +62,21 @@ type TrackerConfig struct {
 
 	// Per-instance default filters, e.g. {product = "Fedora"}.
 	Defaults map[string]string `toml:"defaults"`
+
+	// Concurrency is how many result pages are fetched from this instance
+	// at once (1 disables concurrent paging; 0 means paging.DefaultWorkers).
+	// It applies to backends whose API reports the total number of matches:
+	// Bugzilla (Red Hat's fork), Gitea/Forgejo, GitLab, Redmine and Jira
+	// Server/Data Center. It is ignored elsewhere.
+	Concurrency int `toml:"concurrency"`
+}
+
+// Workers returns the effective page-fetch concurrency for this instance.
+func (tc TrackerConfig) Workers() int {
+	if tc.Concurrency == 0 {
+		return paging.DefaultWorkers
+	}
+	return tc.Concurrency
 }
 
 // Defaults holds config-wide defaults applied before per-instance and
@@ -158,6 +175,9 @@ func (c *Config) Validate() error {
 		}
 		if tc.URL == "" {
 			return fmt.Errorf("tracker %q: missing url", name)
+		}
+		if tc.Concurrency < 0 || tc.Concurrency > paging.MaxWorkers {
+			return fmt.Errorf("tracker %q: concurrency must be between 1 and %d (0 or unset means %d)", name, paging.MaxWorkers, paging.DefaultWorkers)
 		}
 	}
 

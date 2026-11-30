@@ -17,6 +17,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -29,6 +30,7 @@ type Backend struct {
 	flavor  string // "cloud" or "server"
 	apiBase string // "/rest/api/3" (cloud) or "/rest/api/2" (server)
 	client  *client
+	workers int // Server/Data Center pages fetched at once; see paging.All
 }
 
 // New constructs a Jira Backend from its configuration.
@@ -64,6 +66,7 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL:    strings.TrimSuffix(tc.URL, "/"),
 			authHeader: authHeader,
 		},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -133,13 +136,47 @@ const pageSize = 100
 
 // Search runs q as JQL, paginating according to the instance's flavor:
 // Cloud's newer /search/jql endpoint uses a forward-only nextPageToken
-// cursor, while Server/Data Center's /search endpoint uses startAt/total.
+// cursor, so its pages are read one after another, while Server/Data
+// Center's /search endpoint uses startAt/total, which lets the pages after
+// the first be fetched concurrently (see paging.All).
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	jql := buildJQL(q)
 	if b.flavor == "cloud" {
-		return b.searchCloud(ctx, jql)
+		issues, err := b.searchCloud(ctx, jql)
+		if err == nil && len(issues) == 0 {
+			// Cloud answers an invalid query (unknown field, unknown
+			// project or status value, bad sort field) with 200 and an
+			// empty list, which looks the same as "nothing matches".
+			if verr := b.validateJQL(ctx, jql); verr != nil {
+				return nil, verr
+			}
+		}
+		return issues, err
 	}
 	return b.searchServer(ctx, jql)
+}
+
+// validateJQL asks Cloud's /jql/parse endpoint whether jql is valid and
+// returns Jira's own error messages when it is not. It is best effort: if
+// the parse call itself fails (no permission, endpoint missing, network),
+// it returns nil and the caller keeps the empty result.
+func (b *Backend) validateJQL(ctx context.Context, jql string) error {
+	if strings.TrimSpace(jql) == "" {
+		return nil
+	}
+	var resp struct {
+		Queries []struct {
+			Errors []string `json:"errors"`
+		} `json:"queries"`
+	}
+	body := map[string]any{"queries": []string{jql}}
+	if err := b.client.postJSON(ctx, b.apiBase+"/jql/parse?validation=strict", body, &resp); err != nil {
+		return nil
+	}
+	if len(resp.Queries) == 0 || len(resp.Queries[0].Errors) == 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid JQL %q: %s", jql, strings.Join(resp.Queries[0].Errors, "; "))
 }
 
 func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, error) {
@@ -156,7 +193,9 @@ func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, er
 			NextPageToken string      `json:"nextPageToken"`
 		}
 		if err := b.client.postJSON(ctx, b.apiBase+"/search/jql", reqBody, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			// Cloud reports no total, so a timeout's partial result has
+			// an unknown total.
+			return core.Partial(ctx, issues, -1, fmt.Errorf("searching: %w", err))
 		}
 		for _, it := range resp.Issues {
 			issues = append(issues, b.convertIssue(it))
@@ -169,25 +208,39 @@ func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, er
 }
 
 func (b *Backend) searchServer(ctx context.Context, jql string) ([]core.Issue, error) {
-	var issues []core.Issue
-	startAt := 0
-	for {
-		reqBody := map[string]any{"jql": jql, "startAt": startAt, "maxResults": pageSize, "fields": searchFields}
+	items, err := paging.All(ctx, b.workers, func(ctx context.Context, r paging.Request) (paging.Page[jiraIssue], error) {
+		reqBody := map[string]any{"jql": jql, "startAt": r.Offset, "maxResults": pageSize, "fields": searchFields}
 		var resp struct {
-			Total  int         `json:"total"`
+			Total  *int        `json:"total"`
 			Issues []jiraIssue `json:"issues"`
 		}
 		if err := b.client.postJSON(ctx, b.apiBase+"/search", reqBody, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			return paging.Page[jiraIssue]{}, err
 		}
-		for _, it := range resp.Issues {
-			issues = append(issues, b.convertIssue(it))
+		// "total" is optional; treat an absent or zero total as unknown
+		// (an empty result ends the search anyway).
+		total := -1
+		if resp.Total != nil && *resp.Total > 0 {
+			total = *resp.Total
 		}
-		startAt += len(resp.Issues)
-		if len(resp.Issues) == 0 || startAt >= resp.Total {
-			return issues, nil
-		}
+		return paging.Page[jiraIssue]{Items: resp.Issues, Total: total}, nil
+	})
+	if err != nil && !core.IsIncomplete(err) {
+		return nil, fmt.Errorf("searching: %w", err)
 	}
+	issues := make([]core.Issue, 0, len(items))
+	for _, it := range items {
+		issues = append(issues, b.convertIssue(it))
+	}
+	return issues, err // err is nil or a timeout's *core.IncompleteError
+}
+
+// pageDone reports whether read items reach total. Jira documents `total` as
+// optional (it can be left out when expensive to compute), and an absent
+// total decodes as 0, which must not be mistaken for "nothing more to read":
+// without a usable total only an empty page ends the loop.
+func pageDone(read, total int) bool {
+	return total > 0 && read >= total
 }
 
 // Get fetches a single issue by its native key, e.g. "PROJ-123".
@@ -229,7 +282,7 @@ func (b *Backend) getComments(ctx context.Context, key string) ([]core.Comment, 
 			comments = append(comments, core.Comment{Author: c.Author.name(), Created: c.Created.Time(), Body: string(c.Body)})
 		}
 		startAt += len(resp.Comments)
-		if len(resp.Comments) == 0 || startAt >= resp.Total {
+		if len(resp.Comments) == 0 || pageDone(startAt, resp.Total) {
 			return comments, nil
 		}
 	}

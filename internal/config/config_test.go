@@ -183,3 +183,26 @@ func TestResolveCredentialLiteral(t *testing.T) {
 		t.Errorf("got %q, want %q", v, "literal-value")
 	}
 }
+
+func TestValidateConcurrency(t *testing.T) {
+	for _, c := range []struct {
+		value   int
+		wantErr bool
+	}{{-1, true}, {0, false}, {1, false}, {4, false}, {16, false}, {17, true}} {
+		cfg := &Config{Trackers: map[string]TrackerConfig{
+			"bz": {Type: "bugzilla", URL: "https://bugzilla.example.org", Concurrency: c.value},
+		}}
+		if err := cfg.Validate(); (err != nil) != c.wantErr {
+			t.Errorf("concurrency = %d: err = %v, wantErr %v", c.value, err, c.wantErr)
+		}
+	}
+}
+
+func TestWorkers(t *testing.T) {
+	if got := (TrackerConfig{}).Workers(); got != 4 {
+		t.Errorf("unset concurrency: Workers() = %d, want 4", got)
+	}
+	if got := (TrackerConfig{Concurrency: 1}).Workers(); got != 1 {
+		t.Errorf("concurrency = 1: Workers() = %d, want 1", got)
+	}
+}

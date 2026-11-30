@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -47,7 +48,7 @@ func (c *client) getURL(ctx context.Context, fullURL string, out any) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("unexpected status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return fmt.Errorf("unexpected status %s: %s", resp.Status, errorMessage(resp.StatusCode, body))
 	}
 	if out == nil {
 		return nil
@@ -56,4 +57,30 @@ func (c *client) getURL(ctx context.Context, fullURL string, out any) error {
 		return fmt.Errorf("decoding response: %w", err)
 	}
 	return nil
+}
+
+var htmlTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+// errorMessage turns an error response body into one readable line.
+// Launchpad answers 400s with plain text such as `status: Invalid value ...`
+// but answers a query that ran too long with 503 and a full HTML error page
+// (title "Error: Timeout"), which would otherwise be dumped into the message.
+// That happens mostly on the first run of a broad query, for example an
+// unfiltered search of a large distribution; it often succeeds when repeated.
+func errorMessage(status int, body []byte) string {
+	text := strings.TrimSpace(string(body))
+	if !strings.HasPrefix(text, "<") {
+		return text
+	}
+	title := "HTML error page"
+	if m := htmlTitle.FindSubmatch(body); m != nil {
+		if t := strings.TrimSpace(string(m[1])); t != "" {
+			title = t
+		}
+	}
+	msg := title
+	if status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(title), "timeout") {
+		msg += " (Launchpad gave up on the query; narrow it with --state, --since, --label or text, or try again)"
+	}
+	return msg
 }

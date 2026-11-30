@@ -80,13 +80,18 @@ func buildQuery(q core.Query) (url.Values, error) {
 		vals.Set("last_change_time", q.UpdatedSince.Format(time.RFC3339))
 	}
 
+	// `order` takes buglist column names. The database column names
+	// (delta_ts, creation_ts) are silently ignored, which leaves the results
+	// in an arbitrary order (verified on bugzilla.redhat.com and
+	// bugzilla.suse.com). Priority sorts by the instance's configured order,
+	// highest first when ascending ("P1 - Urgent" before "P5 - None").
 	switch q.Sort {
 	case core.SortUpdated:
-		vals.Set("order", "delta_ts DESC")
+		vals.Set("order", "changeddate DESC")
 	case core.SortCreated:
-		vals.Set("order", "creation_ts DESC")
+		vals.Set("order", "opendate DESC")
 	case core.SortPriority:
-		vals.Set("order", "priority DESC")
+		vals.Set("order", "priority")
 	}
 
 	return vals, nil

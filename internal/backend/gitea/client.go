@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -46,29 +47,53 @@ func (c *client) getJSON(ctx context.Context, path string, query url.Values, out
 }
 
 func (c *client) do(req *http.Request, out any) error {
+	_, err := c.doHeader(req, out)
+	return err
+}
+
+// getJSONPage is getJSON for list endpoints. It also returns the total
+// number of matches from the X-Total-Count header, or -1 when the server
+// did not send a usable one.
+func (c *client) getJSONPage(ctx context.Context, path string, query url.Values, out any) (int, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, path, query)
+	if err != nil {
+		return -1, err
+	}
+	h, err := c.doHeader(req, out)
+	if err != nil {
+		return -1, err
+	}
+	total, convErr := strconv.Atoi(h.Get("X-Total-Count"))
+	if convErr != nil || total < 0 {
+		return -1, nil
+	}
+	return total, nil
+}
+
+func (c *client) doHeader(req *http.Request, out any) (http.Header, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
-		return fmt.Errorf("authentication failed (check the configured token)")
+		return nil, fmt.Errorf("authentication failed (check the configured token)")
 	case resp.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("not found")
+		return nil, fmt.Errorf("not found")
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("unexpected status %s: %s", resp.Status, giteaErrorMessage(body))
+		return nil, fmt.Errorf("unexpected status %s: %s", resp.Status, giteaErrorMessage(body))
 	}
 
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decoding response: %w", err)
+		return nil, fmt.Errorf("decoding response: %w", err)
 	}
-	return nil
+	return resp.Header, nil
 }
 
 func giteaErrorMessage(body []byte) string {

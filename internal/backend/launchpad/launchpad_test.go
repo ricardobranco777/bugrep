@@ -5,6 +5,7 @@ package launchpad
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -308,5 +309,97 @@ func TestCheck(t *testing.T) {
 	}
 	if gotPath != "/ubuntu/+source/linux" {
 		t.Errorf("expected the first configured target, got %s", gotPath)
+	}
+}
+
+const launchpadTimeoutPage = `<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en" dir="ltr">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Error: Timeout</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/@@/favicon-32x32.png?v=2022" />
+  </head>
+  <body><h1>Timeout error</h1><p>The database timed out.</p></body>
+</html>`
+
+// A cold, broad query makes Launchpad answer 503 with a whole HTML page. The
+// error must be one readable line, not the page.
+func TestSearchTimeoutPageIsReadable(t *testing.T) {
+	srv := newTestServer(t, func(srv *httptest.Server) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(launchpadTimeoutPage))
+		}
+	})
+	b := newTestBackend(srv, []string{"ubuntu"})
+
+	err := b.client.get(context.Background(), "/ubuntu", nil, nil)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "<") || strings.Contains(msg, "\n") {
+		t.Errorf("error should not contain markup or newlines: %q", msg)
+	}
+	for _, want := range []string{"503", "Error: Timeout", "narrow it"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q should contain %q", msg, want)
+		}
+	}
+}
+
+func TestErrorMessage(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   string // substring
+		not    string // substring that must be absent
+	}{
+		{"plain text 400 is kept", 400, `status: Invalid value "x". Acceptable values are: New`, `Invalid value "x"`, "narrow"},
+		{"html timeout page", 503, launchpadTimeoutPage, "Error: Timeout", "<html"},
+		{"html 503 without title", 503, "<html><body>oops</body></html>", "HTML error page (Launchpad gave up", "<body>"},
+		{"html other status gets no timeout advice", 500, "<html><head><title>Server Error</title></head></html>", "Server Error", "narrow"},
+		{"empty body", 500, "", "", "<"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := errorMessage(c.status, []byte(c.body))
+			if !strings.Contains(got, c.want) {
+				t.Errorf("errorMessage = %q, want it to contain %q", got, c.want)
+			}
+			if c.not != "" && strings.Contains(got, c.not) {
+				t.Errorf("errorMessage = %q, must not contain %q", got, c.not)
+			}
+		})
+	}
+}
+
+func TestSearchTimeoutReturnsPartialResults(t *testing.T) {
+	srv := newTestServer(t, func(srv *httptest.Server) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("ws.start") != "" {
+				<-r.Context().Done()
+				return
+			}
+			writeJSON(t, w, map[string]any{
+				"entries":              []any{sampleTask(srv.URL, 1, "New"), sampleTask(srv.URL, 2, "New")},
+				"next_collection_link": srv.URL + "/ubuntu?ws.op=searchTasks&ws.start=2",
+			})
+		}
+	})
+	b := newTestBackend(srv, []string{"ubuntu"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 2 || inc.Total != -1 {
+		t.Fatalf("got %d issues, Total %d, want 2 and unknown", len(issues), inc.Total)
 	}
 }

@@ -50,7 +50,7 @@ func buildJQL(q core.Query) string {
 		clauses = append(clauses, `updated >= "`+q.UpdatedSince.Format("2006-01-02")+`"`)
 	}
 	if q.Text != "" {
-		clauses = append(clauses, "text ~ "+quoteJQL(q.Text))
+		clauses = append(clauses, "text ~ "+quoteJQL(escapeLucene(q.Text)))
 	}
 
 	var b strings.Builder
@@ -81,6 +81,34 @@ func jqlUser(u string) string {
 		return "currentUser()"
 	}
 	return quoteJQL(u)
+}
+
+// luceneSpecial lists the characters Jira's text index treats as query
+// syntax inside a `text ~ "..."` clause.
+const luceneSpecial = `+-&|!(){}[]^"~*?:\/`
+
+// escapeLucene makes free text match literally in a `text ~` clause. Jira
+// parses the string as a Lucene query, so unescaped syntax characters make
+// Server/Data Center reject the whole search with a 400 (for example
+// "[regression]", "{x}", "foo()" or "a^b") and make Cloud quietly return
+// nothing for some of them. The bare words AND, OR and NOT are lowercased
+// because they cannot be escaped and matching ignores case.
+func escapeLucene(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(luceneSpecial, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	words := strings.Split(b.String(), " ")
+	for i, w := range words {
+		switch w {
+		case "AND", "OR", "NOT":
+			words[i] = strings.ToLower(w)
+		}
+	}
+	return strings.Join(words, " ")
 }
 
 func quoteJQL(s string) string {

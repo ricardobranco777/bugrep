@@ -13,6 +13,7 @@ package launchpad
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -116,9 +117,17 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 
 	var allIssues []core.Issue
 	var failed int
+	var tally core.Tally
 	for _, o := range outcomes {
-		if o.err != nil {
+		var inc *core.IncompleteError
+		switch {
+		case o.err == nil:
+			tally.Complete(len(o.issues))
+		case errors.As(o.err, &inc):
+			tally.Partial(inc) // ran out of time: keep what it read
+		default:
 			failed++
+			tally.Failed(ctx, o.err)
 			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %s: %v\n", b.name, o.target, o.err)
 			continue
 		}
@@ -127,7 +136,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	if failed == len(targets) {
 		return nil, fmt.Errorf("all %d configured target(s) failed", len(targets))
 	}
-	return allIssues, nil
+	return allIssues, tally.Err()
 }
 
 func (b *Backend) searchTarget(ctx context.Context, targetPath string, vals url.Values) ([]core.Issue, error) {
@@ -142,7 +151,7 @@ func (b *Backend) searchTarget(ctx context.Context, targetPath string, vals url.
 	for resp.NextCollectionLink != "" {
 		var next searchResponse
 		if err := b.client.getURL(ctx, resp.NextCollectionLink, &next); err != nil {
-			return nil, err
+			return core.Partial(ctx, issues, -1, err)
 		}
 		for _, it := range next.Entries {
 			issues = append(issues, b.convertTask(it))

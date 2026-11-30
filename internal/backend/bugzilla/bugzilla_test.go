@@ -3,10 +3,16 @@
 package bugzilla
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +37,17 @@ func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
 	}
 }
 
+// writeBugs serves bugs like a Bugzilla with no page-size cap: it honors
+// offset and returns an empty page past the end. The backend only stops on an
+// empty page (or total_matches), so handlers that ignore offset would be paged
+// forever.
+func writeBugs(t *testing.T, w http.ResponseWriter, r *http.Request, bugs []any) {
+	t.Helper()
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	offset = min(offset, len(bugs))
+	writeJSON(t, w, map[string]any{"bugs": bugs[offset:]})
+}
+
 func rawBug(id int, summary string) map[string]any {
 	return map[string]any{
 		"id": id, "summary": summary, "status": "NEW", "resolution": "",
@@ -49,7 +66,7 @@ func TestSearchSinglePage(t *testing.T) {
 		if r.Header.Get("X-BUGZILLA-API-KEY") != "test-key" {
 			t.Errorf("missing api key header")
 		}
-		writeJSON(t, w, map[string]any{"bugs": []any{rawBug(2234567, "Something broke")}})
+		writeBugs(t, w, r, []any{rawBug(2234567, "Something broke")})
 	})
 
 	issues, err := b.Search(t.Context(), core.Query{State: core.StateOpen})
@@ -81,7 +98,7 @@ func TestSearchComponentAsArray(t *testing.T) {
 	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		bug := rawBug(1, "Kernel oops")
 		bug["component"] = []string{"kernel", "GFS-kernel"}
-		writeJSON(t, w, map[string]any{"bugs": []any{bug}})
+		writeBugs(t, w, r, []any{bug})
 	})
 	issues, err := b.Search(t.Context(), core.Query{})
 	if err != nil {
@@ -95,7 +112,7 @@ func TestSearchComponentAsArray(t *testing.T) {
 
 func TestSearchComponentAsPlainString(t *testing.T) {
 	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(t, w, map[string]any{"bugs": []any{rawBug(1, "Something broke")}})
+		writeBugs(t, w, r, []any{rawBug(1, "Something broke")})
 	})
 	issues, err := b.Search(t.Context(), core.Query{})
 	if err != nil {
@@ -112,7 +129,7 @@ func TestSearchClosedResolution(t *testing.T) {
 		bug := rawBug(1, "Fixed thing")
 		bug["resolution"] = "FIXED"
 		bug["status"] = "CLOSED"
-		writeJSON(t, w, map[string]any{"bugs": []any{bug}})
+		writeBugs(t, w, r, []any{bug})
 	})
 	issues, err := b.Search(t.Context(), core.Query{State: core.StateClosed})
 	if err != nil {
@@ -130,14 +147,11 @@ func TestSearchPagination(t *testing.T) {
 	var requests int
 	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		offset := r.URL.Query().Get("offset")
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		var bugs []any
-		if offset == "0" {
-			for i := range pageSize {
-				bugs = append(bugs, rawBug(i+1, "bug"))
-			}
-		} else {
-			bugs = append(bugs, rawBug(1000, "last bug"))
+		for id := offset + 1; id <= min(offset+limit, pageSize+1); id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
 		}
 		writeJSON(t, w, map[string]any{"bugs": bugs})
 	})
@@ -149,8 +163,84 @@ func TestSearchPagination(t *testing.T) {
 	if len(issues) != pageSize+1 {
 		t.Fatalf("expected %d issues, got %d", pageSize+1, len(issues))
 	}
-	if requests != 2 {
-		t.Fatalf("expected 2 requests, got %d", requests)
+	if requests != 3 {
+		t.Fatalf("expected 3 requests (a full page, a short page, then the empty page that ends the search), got %d", requests)
+	}
+}
+
+// bugzilla.redhat.com answers every search with 20 bugs whatever limit was
+// asked for. The backend must neither stop at the first (short) page nor
+// skip bugs by advancing offset by pageSize.
+func TestSearchServerIgnoresLimit(t *testing.T) {
+	const serverPage, total = 20, 45
+	for _, tc := range []struct {
+		name        string
+		sendTotal   bool
+		wantOffsets []string
+	}{
+		{"with total_matches", true, []string{"0", "20", "40"}},
+		{"without total_matches", false, []string{"0", "20", "40", "45"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var offsets []string
+			b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				offsets = append(offsets, strconv.Itoa(offset))
+				var bugs []any
+				for id := offset + 1; id <= min(offset+serverPage, total); id++ {
+					bugs = append(bugs, rawBug(id, "bug"))
+				}
+				resp := map[string]any{"bugs": bugs, "limit": strconv.Itoa(serverPage), "offset": offset}
+				if tc.sendTotal {
+					resp["total_matches"] = total
+				}
+				writeJSON(t, w, resp)
+			})
+
+			issues, err := b.Search(t.Context(), core.Query{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(issues) != total {
+				t.Fatalf("expected %d issues, got %d", total, len(issues))
+			}
+			seen := map[string]bool{}
+			for _, is := range issues {
+				if seen[is.Key] {
+					t.Fatalf("duplicate issue %s", is.Key)
+				}
+				seen[is.Key] = true
+			}
+			if !slices.Equal(offsets, tc.wantOffsets) {
+				t.Fatalf("offsets requested = %v, want %v", offsets, tc.wantOffsets)
+			}
+		})
+	}
+}
+
+func TestSearchWithoutCriteriaGetsHint(t *testing.T) {
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, map[string]any{"error": true, "code": 1000,
+			"message": "You may not search, or create saved searches, without any search terms."})
+	})
+	_, err := b.Search(t.Context(), core.Query{State: core.StateAll})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"without any search terms", "at least one filter"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should contain %q", err, want)
+		}
+	}
+}
+
+func TestOtherSearchErrorsGetNoHint(t *testing.T) {
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, map[string]any{"error": true, "code": 306, "message": "Invalid Bugzilla_api_key."})
+	})
+	_, err := b.Search(t.Context(), core.Query{})
+	if err == nil || strings.Contains(err.Error(), "at least one filter") {
+		t.Fatalf("unrelated errors must not carry the hint, got %v", err)
 	}
 }
 
@@ -316,5 +406,113 @@ func TestCheckUnauthenticatedUsesVersion(t *testing.T) {
 	}
 	if gotPath != "/rest/version" {
 		t.Errorf("expected /rest/version, got %s", gotPath)
+	}
+}
+
+// With Red Hat's total_matches, the pages after the first are fetched
+// concurrently, and the result keeps the server's order.
+func TestSearchConcurrentPages(t *testing.T) {
+	const serverPage, total = 20, 205
+	var mu sync.Mutex
+	var offsets []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		mu.Lock()
+		offsets = append(offsets, offset)
+		mu.Unlock()
+		var bugs []any
+		for id := offset + 1; id <= min(offset+serverPage, total); id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs, "total_matches": total})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if is.Key != strconv.Itoa(i+1) {
+			t.Fatalf("issue %d has key %s: the server's order was not kept", i, is.Key)
+		}
+	}
+	slices.Sort(offsets)
+	if want := []int{0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200}; !slices.Equal(offsets, want) {
+		t.Errorf("offsets = %v, want %v", offsets, want)
+	}
+	if m := maxInFlight.Load(); m < 2 || m > 4 {
+		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
+	}
+}
+
+// Stock Bugzilla reports no total, so pages must be read one at a time.
+func TestSearchWithoutTotalIsSequential(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(2 * time.Millisecond)
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		var bugs []any
+		for id := offset + 1; id <= min(offset+20, 65); id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 65 {
+		t.Fatalf("expected 65 issues, got %d", len(issues))
+	}
+	if m := maxInFlight.Load(); m != 1 {
+		t.Errorf("max concurrent requests = %d, want 1", m)
+	}
+}
+
+// When the per-tracker timeout expires mid-search, the bugs read so far are
+// returned with an IncompleteError rather than thrown away.
+func TestSearchTimeoutReturnsPartialResults(t *testing.T) {
+	const serverPage, total = 20, 100
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if offset >= 60 {
+			<-r.Context().Done() // too slow: the client gives up
+			return
+		}
+		var bugs []any
+		for id := offset + 1; id <= offset+serverPage; id++ {
+			bugs = append(bugs, rawBug(id, "bug"))
+		}
+		writeJSON(t, w, map[string]any{"bugs": bugs, "total_matches": total})
+	})
+	b.workers = 1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	issues, err := b.Search(ctx, core.Query{})
+
+	var inc *core.IncompleteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("err = %v, want *core.IncompleteError", err)
+	}
+	if len(issues) != 60 || inc.Total != total {
+		t.Fatalf("got %d issues of %d, want 60 of %d", len(issues), inc.Total, total)
 	}
 }

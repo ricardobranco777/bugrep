@@ -7,7 +7,9 @@ package gitea
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -28,10 +31,11 @@ func init() {
 // Backend is the Gitea/Forgejo tracker implementation. typ is "gitea" or
 // "forgejo", exactly as configured, since they're otherwise identical.
 type Backend struct {
-	name   string
-	typ    string
-	client *client
-	scope  scope
+	name    string
+	typ     string
+	client  *client
+	scope   scope
+	workers int // pages fetched at once; see paging.All
 
 	meOnce  sync.Once
 	meLogin string
@@ -60,7 +64,8 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL: strings.TrimSuffix(tc.URL, "/"),
 			token:   token,
 		},
-		scope: scope{Orgs: tc.Orgs, Repos: tc.Repos},
+		scope:   scope{Orgs: tc.Orgs, Repos: tc.Repos},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -146,9 +151,17 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 
 	var allIssues []core.Issue
 	var failed int
+	var tally core.Tally
 	for _, o := range outcomes {
-		if o.err != nil {
+		var inc *core.IncompleteError
+		switch {
+		case o.err == nil:
+			tally.Complete(len(o.issues))
+		case errors.As(o.err, &inc):
+			tally.Partial(inc) // ran out of time: keep what it read
+		default:
 			failed++
+			tally.Failed(ctx, o.err)
 			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %s %s: %v\n", b.name, o.target.kind, o.target.id, o.err)
 			continue
 		}
@@ -157,7 +170,7 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	if failed == len(targets) {
 		return nil, fmt.Errorf("all %d configured org(s)/repo(s) failed", len(targets))
 	}
-	return allIssues, nil
+	return allIssues, tally.Err()
 }
 
 func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) ([]core.Issue, error) {
@@ -186,22 +199,11 @@ func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) 
 		return nil, fmt.Errorf("invalid repo %q: want owner/repo", project)
 	}
 
-	var issues []core.Issue
-	for page := 1; ; page++ {
-		var items []issueItem
-		if err := b.client.getJSON(ctx, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), pageParams(vals, page, pageSize), &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			if it.PullRequest != nil {
-				continue
-			}
-			issues = append(issues, b.convertItem(it))
-		}
-		if len(items) < pageSize {
-			return issues, nil
-		}
+	items, err := fetchPages[issueItem](ctx, b.client, b.workers, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), vals)
+	if err != nil && !core.IsIncomplete(err) {
+		return nil, err
 	}
+	return b.issuesFromItems(items), err // err is nil or a timeout's *core.IncompleteError
 }
 
 func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]core.Issue, error) {
@@ -214,22 +216,38 @@ func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]co
 	}
 	vals.Set("owner", org)
 
-	var issues []core.Issue
-	for page := 1; ; page++ {
-		var items []issueItem
-		if err := b.client.getJSON(ctx, "/repos/issues/search", pageParams(vals, page, pageSize), &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			if it.PullRequest != nil {
-				continue
-			}
-			issues = append(issues, b.convertItem(it))
-		}
-		if len(items) < pageSize {
-			return issues, nil
-		}
+	items, err := fetchPages[issueItem](ctx, b.client, b.workers, "/repos/issues/search", vals)
+	if err != nil && !core.IsIncomplete(err) {
+		return nil, err
 	}
+	return b.issuesFromItems(items), err // err is nil or a timeout's *core.IncompleteError
+}
+
+// issuesFromItems converts API items to issues, dropping pull requests.
+func (b *Backend) issuesFromItems(items []issueItem) []core.Issue {
+	var issues []core.Issue
+	for _, it := range items {
+		if it.PullRequest != nil {
+			continue
+		}
+		issues = append(issues, b.convertItem(it))
+	}
+	return issues
+}
+
+// fetchPages reads every page of a list endpoint with paging.All: pages are
+// fetched concurrently when the server sends X-Total-Count, and one at a time
+// until an empty page otherwise. Gitea caps the requested page size at
+// [api] MAX_RESPONSE_ITEMS, so the first page's size is the real one.
+func fetchPages[T any](ctx context.Context, c *client, workers int, path string, vals url.Values) ([]T, error) {
+	return paging.All(ctx, workers, func(ctx context.Context, r paging.Request) (paging.Page[T], error) {
+		var items []T
+		total, err := c.getJSONPage(ctx, path, pageParams(vals, r.Index+1, pageSize), &items)
+		if err != nil {
+			return paging.Page[T]{}, err
+		}
+		return paging.Page[T]{Items: items, Total: total}, nil
+	})
 }
 
 // Get fetches a single issue by its "owner/repo#number" key.
@@ -260,20 +278,15 @@ func (b *Backend) Get(ctx context.Context, key string, withComments bool) (*core
 }
 
 func (b *Backend) getComments(ctx context.Context, owner, repo, number string) ([]core.Comment, error) {
-	var comments []core.Comment
-	for page := 1; ; page++ {
-		vals := pageParams(nil, page, pageSize)
-		var items []commentItem
-		if err := b.client.getJSON(ctx, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), vals, &items); err != nil {
-			return nil, err
-		}
-		for _, c := range items {
-			comments = append(comments, core.Comment{Author: c.User.Login, Created: c.CreatedAt, Body: c.Body})
-		}
-		if len(items) < pageSize {
-			return comments, nil
-		}
+	items, err := fetchPages[commentItem](ctx, b.client, b.workers, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), nil)
+	if err != nil {
+		return nil, err
 	}
+	comments := make([]core.Comment, 0, len(items))
+	for _, c := range items {
+		comments = append(comments, core.Comment{Author: c.User.Login, Created: c.CreatedAt, Body: c.Body})
+	}
+	return comments, nil
 }
 
 type giteaLabel struct {

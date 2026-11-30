@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ricardobranco777/bugrep/internal/core"
 )
@@ -264,5 +269,53 @@ func TestCheckUnauthenticated(t *testing.T) {
 	}
 	if gotPath != "/issue_statuses.json" {
 		t.Errorf("expected /issue_statuses.json, got %s", gotPath)
+	}
+}
+
+// total_count lets the pages after the first be fetched concurrently; the
+// result keeps the server's order.
+func TestSearchConcurrentPages(t *testing.T) {
+	const total = 250
+	var mu sync.Mutex
+	var offsets []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		mu.Lock()
+		offsets = append(offsets, offset)
+		mu.Unlock()
+		var issues []any
+		for id := offset + 1; id <= min(offset+limit, total); id++ {
+			issues = append(issues, rawIssue(id, "x", 1, "New"))
+		}
+		writeJSON(t, w, map[string]any{"issues": issues, "total_count": total})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{State: core.StateOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if is.Key != strconv.Itoa(i+1) {
+			t.Fatalf("issue %d has key %s: the server's order was not kept", i, is.Key)
+		}
+	}
+	slices.Sort(offsets)
+	if want := []int{0, 100, 200}; !slices.Equal(offsets, want) {
+		t.Errorf("offsets = %v, want %v", offsets, want)
+	}
+	if m := maxInFlight.Load(); m != 2 {
+		t.Errorf("max concurrent requests = %d, want 2 (the two pages after the first)", m)
 	}
 }

@@ -48,7 +48,12 @@ func TestBuildJQL(t *testing.T) {
 		{
 			name: "text search is quoted and escaped",
 			q:    core.Query{Text: `has "quotes" and \backslash`},
-			want: `text ~ "has \"quotes\" and \\backslash"`,
+			want: `text ~ "has \\\"quotes\\\" and \\\\backslash"`,
+		},
+		{
+			name: "text search escapes Lucene syntax characters",
+			q:    core.Query{Text: `[regression] crash in foo()`},
+			want: `text ~ "\\[regression\\] crash in foo\\(\\)"`,
 		},
 		{
 			name: "created and updated since",
@@ -77,5 +82,32 @@ func TestBuildJQL(t *testing.T) {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestEscapeLucene(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"plain words", "plain words"},
+		{"[regression]", `\[regression\]`},
+		{"{x}", `\{x\}`},
+		{"a^b", `a\^b`},
+		{"foo()", `foo\(\)`},
+		{"error: bad", `error\: bad`},
+		{"what?", `what\?`},
+		{"*foo ~bar", `\*foo \~bar`},
+		{"a && b || !c", `a \&\& b \|\| \!c`},
+		{"a-b +c /d", `a\-b \+c \/d`},
+		{`say "hi"`, `say \"hi\"`},
+		{`C:\temp`, `C\:\\temp`},
+		{"AND", "and"},
+		{"a OR b NOT c", "a or b not c"},
+		{"ANDROID Order", "ANDROID Order"}, // only whole words are lowercased
+		{"naïve [ü]", `naïve \[ü\]`},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := escapeLucene(c.in); got != c.want {
+			t.Errorf("escapeLucene(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
