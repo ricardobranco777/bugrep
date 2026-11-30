@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -40,27 +41,47 @@ func (c *client) newRequest(ctx context.Context, method, path string, query url.
 // may be nil to discard the body). Non-2xx responses are turned into an
 // error describing what went wrong.
 func (c *client) do(req *http.Request, out any) error {
+	_, err := c.doHeader(req, out)
+	return err
+}
+
+// doPage is do for list endpoints. It also returns the total number of
+// matches from the X-Total header, or -1 when it is absent: GitLab omits it
+// when more than 10,000 records match.
+func (c *client) doPage(req *http.Request, out any) (int, error) {
+	h, err := c.doHeader(req, out)
+	if err != nil {
+		return -1, err
+	}
+	total, convErr := strconv.Atoi(h.Get("X-Total"))
+	if convErr != nil || total < 0 {
+		return -1, nil
+	}
+	return total, nil
+}
+
+func (c *client) doHeader(req *http.Request, out any) (http.Header, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
-		return fmt.Errorf("authentication failed (check the configured token)")
+		return nil, fmt.Errorf("authentication failed (check the configured token)")
 	case resp.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("not found")
+		return nil, fmt.Errorf("not found")
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("unexpected status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("unexpected status %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decoding response: %w", err)
+		return nil, fmt.Errorf("decoding response: %w", err)
 	}
-	return nil
+	return resp.Header, nil
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -27,9 +28,10 @@ func init() {
 
 // Backend is the GitLab tracker implementation.
 type Backend struct {
-	name   string
-	client *client
-	scope  scope
+	name    string
+	client  *client
+	scope   scope
+	workers int // pages fetched at once; see paging.All
 
 	meOnce     sync.Once
 	meUsername string
@@ -62,7 +64,8 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL: baseURL,
 			token:   token,
 		},
-		scope: scope{Groups: tc.Groups, Projects: tc.Projects},
+		scope:   scope{Groups: tc.Groups, Projects: tc.Projects},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -196,31 +199,44 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 }
 
 func (b *Backend) fetchIssues(ctx context.Context, tg target, vals url.Values) ([]core.Issue, error) {
-	var issues []core.Issue
-	for page := 1; ; page++ {
-		pageVals := vals.Clone()
-		pageVals.Set("per_page", strconv.Itoa(pageSize))
-		pageVals.Set("page", strconv.Itoa(page))
-		if tg.kind == "group" {
-			pageVals.Set("include_subgroups", "true")
-		}
-
-		path := fmt.Sprintf("/api/v4/%ss/%s/issues", tg.kind, url.PathEscape(tg.id))
-		req, err := b.client.newRequest(ctx, http.MethodGet, path, pageVals)
-		if err != nil {
-			return nil, err
-		}
-		var items []issueItem
-		if err := b.client.do(req, &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			issues = append(issues, convertItem(b.name, it))
-		}
-		if len(items) < pageSize {
-			return issues, nil
-		}
+	vals = vals.Clone()
+	if tg.kind == "group" {
+		vals.Set("include_subgroups", "true")
 	}
+	path := fmt.Sprintf("/api/v4/%ss/%s/issues", tg.kind, url.PathEscape(tg.id))
+	items, err := fetchPages[issueItem](ctx, b.client, b.workers, path, vals)
+	if err != nil {
+		return nil, err
+	}
+	issues := make([]core.Issue, 0, len(items))
+	for _, it := range items {
+		issues = append(issues, convertItem(b.name, it))
+	}
+	return issues, nil
+}
+
+// fetchPages reads every page of a list endpoint with paging.All: pages are
+// fetched concurrently when GitLab sends X-Total, and one at a time until an
+// empty page when it doesn't (above 10,000 matches).
+func fetchPages[T any](ctx context.Context, c *client, workers int, path string, vals url.Values) ([]T, error) {
+	return paging.All(ctx, workers, func(ctx context.Context, r paging.Request) (paging.Page[T], error) {
+		pageVals := vals.Clone()
+		if pageVals == nil {
+			pageVals = url.Values{}
+		}
+		pageVals.Set("per_page", strconv.Itoa(pageSize))
+		pageVals.Set("page", strconv.Itoa(r.Index+1))
+		req, err := c.newRequest(ctx, http.MethodGet, path, pageVals)
+		if err != nil {
+			return paging.Page[T]{}, err
+		}
+		var items []T
+		total, err := c.doPage(req, &items)
+		if err != nil {
+			return paging.Page[T]{}, err
+		}
+		return paging.Page[T]{Items: items, Total: total}, nil
+	})
 }
 
 // Get fetches a single issue by its "group/project#iid" key.
@@ -252,31 +268,19 @@ func (b *Backend) Get(ctx context.Context, key string, withComments bool) (*core
 }
 
 func (b *Backend) getNotes(ctx context.Context, project, iid string) ([]core.Comment, error) {
-	var comments []core.Comment
-	for page := 1; ; page++ {
-		vals := url.Values{}
-		vals.Set("per_page", strconv.Itoa(pageSize))
-		vals.Set("page", strconv.Itoa(page))
-
-		path := fmt.Sprintf("/api/v4/projects/%s/issues/%s/notes", url.PathEscape(project), iid)
-		req, err := b.client.newRequest(ctx, http.MethodGet, path, vals)
-		if err != nil {
-			return nil, err
-		}
-		var items []noteItem
-		if err := b.client.do(req, &items); err != nil {
-			return nil, err
-		}
-		for _, n := range items {
-			if n.System {
-				continue // skip "changed status to closed" style system notes
-			}
-			comments = append(comments, core.Comment{Author: n.Author.Username, Created: n.CreatedAt, Body: n.Body})
-		}
-		if len(items) < pageSize {
-			return comments, nil
-		}
+	path := fmt.Sprintf("/api/v4/projects/%s/issues/%s/notes", url.PathEscape(project), iid)
+	items, err := fetchPages[noteItem](ctx, b.client, b.workers, path, nil)
+	if err != nil {
+		return nil, err
 	}
+	var comments []core.Comment
+	for _, n := range items {
+		if n.System {
+			continue // skip "changed status to closed" style system notes
+		}
+		comments = append(comments, core.Comment{Author: n.Author.Username, Created: n.CreatedAt, Body: n.Body})
+	}
+	return comments, nil
 }
 
 // issueItem is the GitLab issue JSON shape, shared by the list endpoints

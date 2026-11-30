@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +31,15 @@ func newTestBackend(t *testing.T, sc scope, handler http.HandlerFunc) *Backend {
 	}
 }
 
+// writeJSON encodes v. For a list it also sets X-Total to the list length
+// unless the handler already set one: the backend doesn't treat a short page
+// as the last one, so fixed-list handlers that ignore the page parameter
+// would otherwise be paged forever.
 func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
 	t.Helper()
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice && w.Header().Get("X-Total") == "" {
+		w.Header().Set("X-Total", strconv.Itoa(rv.Len()))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		t.Fatal(err)
@@ -160,6 +171,7 @@ func TestSearchPagination(t *testing.T) {
 		} else {
 			items = append(items, sampleIssue(101, "group/project#101"))
 		}
+		w.Header().Set("X-Total", strconv.Itoa(pageSize+1))
 		writeJSON(t, w, items)
 	})
 
@@ -169,6 +181,86 @@ func TestSearchPagination(t *testing.T) {
 	}
 	if len(issues) != pageSize+1 {
 		t.Fatalf("expected %d issues, got %d", pageSize+1, len(issues))
+	}
+}
+
+// With X-Total, pages after the first are fetched concurrently and the
+// result keeps the server's order.
+func TestSearchConcurrentPages(t *testing.T) {
+	const total = 350
+	var mu sync.Mutex
+	var pages []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, scope{Projects: []string{"group/project"}}, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		mu.Lock()
+		pages = append(pages, page)
+		mu.Unlock()
+		var items []issueItem
+		for iid := (page-1)*pageSize + 1; iid <= min(page*pageSize, total); iid++ {
+			items = append(items, sampleIssue(iid, "group/project#"+strconv.Itoa(iid)))
+		}
+		w.Header().Set("X-Total", strconv.Itoa(total))
+		writeJSON(t, w, items)
+	})
+	b.workers = 4
+
+	issues, err := b.Search(context.Background(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if want := "group/project#" + strconv.Itoa(i+1); is.Key != want {
+			t.Fatalf("issue %d is %s, want %s: the server's order was not kept", i, is.Key, want)
+		}
+	}
+	slices.Sort(pages)
+	if want := []int{1, 2, 3, 4}; !slices.Equal(pages, want) {
+		t.Errorf("pages = %v, want %v", pages, want)
+	}
+	if m := maxInFlight.Load(); m != 3 {
+		t.Errorf("max concurrent requests = %d, want 3 (the pages after the first)", m)
+	}
+}
+
+// Above 10,000 matches GitLab omits X-Total: read pages one at a time until
+// an empty page, without assuming that a short page is the last.
+func TestSearchWithoutTotalIsSequential(t *testing.T) {
+	const serverPage, total = 40, 90 // a server whose per_page cap is below ours
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, scope{Projects: []string{"group/project"}}, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		var items []issueItem
+		for iid := (page-1)*serverPage + 1; iid <= min(page*serverPage, total); iid++ {
+			items = append(items, sampleIssue(iid, "group/project#"+strconv.Itoa(iid)))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items) // no X-Total
+	})
+	b.workers = 4
+
+	issues, err := b.Search(context.Background(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	if m := maxInFlight.Load(); m != 1 {
+		t.Errorf("max concurrent requests = %d, want 1", m)
 	}
 }
 
