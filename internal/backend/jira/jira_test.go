@@ -9,7 +9,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ricardobranco777/bugrep/internal/core"
 )
@@ -471,5 +474,54 @@ func TestPageDone(t *testing.T) {
 		if got := pageDone(c.read, c.total); got != c.want {
 			t.Errorf("pageDone(%d, %d) = %v, want %v", c.read, c.total, got, c.want)
 		}
+	}
+}
+
+// Server/Data Center reports total, so the pages after the first are
+// fetched concurrently, with the server's (possibly capped) page size.
+func TestSearchServerConcurrentPages(t *testing.T) {
+	const serverMax, total = 50, 230 // jira.atlassian.com-style cap below our maxResults
+	var mu sync.Mutex
+	var starts []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, "server", func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		startAt := int(body["startAt"].(float64))
+		mu.Lock()
+		starts = append(starts, startAt)
+		mu.Unlock()
+		var issues []any
+		for i := startAt + 1; i <= min(startAt+serverMax, total); i++ {
+			issues = append(issues, rawIssue("PROJ-"+strconv.Itoa(i), "issue"))
+		}
+		writeJSON(t, w, map[string]any{"startAt": startAt, "maxResults": serverMax, "total": total, "issues": issues})
+	})
+	b.workers = 4
+
+	issues, err := b.Search(t.Context(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if want := "PROJ-" + strconv.Itoa(i+1); is.Key != want {
+			t.Fatalf("issue %d is %s, want %s: the server's order was not kept", i, is.Key, want)
+		}
+	}
+	slices.Sort(starts)
+	if want := []int{0, 50, 100, 150, 200}; !slices.Equal(starts, want) {
+		t.Errorf("startAt values = %v, want %v", starts, want)
+	}
+	if m := maxInFlight.Load(); m < 2 || m > 4 {
+		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
 	}
 }

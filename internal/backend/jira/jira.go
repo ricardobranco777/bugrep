@@ -17,6 +17,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -29,6 +30,7 @@ type Backend struct {
 	flavor  string // "cloud" or "server"
 	apiBase string // "/rest/api/3" (cloud) or "/rest/api/2" (server)
 	client  *client
+	workers int // Server/Data Center pages fetched at once; see paging.All
 }
 
 // New constructs a Jira Backend from its configuration.
@@ -64,6 +66,7 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL:    strings.TrimSuffix(tc.URL, "/"),
 			authHeader: authHeader,
 		},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -133,7 +136,9 @@ const pageSize = 100
 
 // Search runs q as JQL, paginating according to the instance's flavor:
 // Cloud's newer /search/jql endpoint uses a forward-only nextPageToken
-// cursor, while Server/Data Center's /search endpoint uses startAt/total.
+// cursor, so its pages are read one after another, while Server/Data
+// Center's /search endpoint uses startAt/total, which lets the pages after
+// the first be fetched concurrently (see paging.All).
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	jql := buildJQL(q)
 	if b.flavor == "cloud" {
@@ -201,25 +206,31 @@ func (b *Backend) searchCloud(ctx context.Context, jql string) ([]core.Issue, er
 }
 
 func (b *Backend) searchServer(ctx context.Context, jql string) ([]core.Issue, error) {
-	var issues []core.Issue
-	startAt := 0
-	for {
-		reqBody := map[string]any{"jql": jql, "startAt": startAt, "maxResults": pageSize, "fields": searchFields}
+	items, err := paging.All(ctx, b.workers, func(ctx context.Context, r paging.Request) (paging.Page[jiraIssue], error) {
+		reqBody := map[string]any{"jql": jql, "startAt": r.Offset, "maxResults": pageSize, "fields": searchFields}
 		var resp struct {
-			Total  int         `json:"total"`
+			Total  *int        `json:"total"`
 			Issues []jiraIssue `json:"issues"`
 		}
 		if err := b.client.postJSON(ctx, b.apiBase+"/search", reqBody, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			return paging.Page[jiraIssue]{}, err
 		}
-		for _, it := range resp.Issues {
-			issues = append(issues, b.convertIssue(it))
+		// "total" is optional; treat an absent or zero total as unknown
+		// (an empty result ends the search anyway).
+		total := -1
+		if resp.Total != nil && *resp.Total > 0 {
+			total = *resp.Total
 		}
-		startAt += len(resp.Issues)
-		if len(resp.Issues) == 0 || pageDone(startAt, resp.Total) {
-			return issues, nil
-		}
+		return paging.Page[jiraIssue]{Items: resp.Issues, Total: total}, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("searching: %w", err)
 	}
+	issues := make([]core.Issue, 0, len(items))
+	for _, it := range items {
+		issues = append(issues, b.convertIssue(it))
+	}
+	return issues, nil
 }
 
 // pageDone reports whether read items reach total. Jira documents `total` as
