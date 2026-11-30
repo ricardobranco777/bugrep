@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -25,7 +27,20 @@ func newTestBackend(t *testing.T, sc scope, handler http.HandlerFunc) *Backend {
 	}
 }
 
+// writeJSON encodes v. For a list it also sets X-Total-Count to the list
+// length unless the handler already set one, because the backend no longer
+// treats a short page as the last page: fixed-list handlers that ignore the
+// page parameter would otherwise be paged forever.
 func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice && w.Header().Get("X-Total-Count") == "" {
+		w.Header().Set("X-Total-Count", strconv.Itoa(rv.Len()))
+	}
+	writeJSONNoTotal(t, w, v)
+}
+
+// writeJSONNoTotal encodes v without adding an X-Total-Count header.
+func writeJSONNoTotal(t *testing.T, w http.ResponseWriter, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
@@ -118,6 +133,7 @@ func TestSearchPagination(t *testing.T) {
 	var requests int
 	b := newTestBackend(t, scope{Repos: []string{"owner/repo"}}, func(w http.ResponseWriter, r *http.Request) {
 		requests++
+		w.Header().Set("X-Total-Count", strconv.Itoa(pageSize+1))
 		page := r.URL.Query().Get("page")
 		var items []issueItem
 		if page == "1" {
@@ -138,7 +154,97 @@ func TestSearchPagination(t *testing.T) {
 		t.Fatalf("expected %d issues, got %d", pageSize+1, len(issues))
 	}
 	if requests != 2 {
-		t.Fatalf("expected 2 requests, got %d", requests)
+		t.Fatalf("expected 2 requests (X-Total-Count reached after page 2), got %d", requests)
+	}
+}
+
+// A server whose MAX_RESPONSE_ITEMS is below our page size returns short
+// pages. Neither the short page nor a missing X-Total-Count may end the
+// search early.
+func TestSearchPaginationServerCapBelowPageSize(t *testing.T) {
+	const serverMax, total = 30, 65
+	for _, tc := range []struct {
+		name        string
+		sendTotal   bool
+		wantRequest int
+	}{
+		{"with X-Total-Count", true, 3},
+		{"without X-Total-Count", false, 4}, // the empty page proves the end
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests int
+			b := newTestBackend(t, scope{Repos: []string{"owner/repo"}}, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				var items []issueItem
+				for n := (page-1)*serverMax + 1; n <= min(page*serverMax, total); n++ {
+					items = append(items, sampleItem(n, "owner/repo"))
+				}
+				if tc.sendTotal {
+					w.Header().Set("X-Total-Count", strconv.Itoa(total))
+					writeJSON(t, w, items)
+				} else {
+					writeJSONNoTotal(t, w, items)
+				}
+			})
+			issues, err := b.Search(context.Background(), core.Query{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(issues) != total {
+				t.Fatalf("expected %d issues, got %d", total, len(issues))
+			}
+			if requests != tc.wantRequest {
+				t.Fatalf("expected %d requests, got %d", tc.wantRequest, requests)
+			}
+		})
+	}
+}
+
+func TestSearchOrgPaginationServerCapBelowPageSize(t *testing.T) {
+	const serverMax, total = 20, 45
+	b := newTestBackend(t, scope{Orgs: []string{"myorg"}}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", strconv.Itoa(total))
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		var items []issueItem
+		for n := (page-1)*serverMax + 1; n <= min(page*serverMax, total); n++ {
+			items = append(items, sampleItem(n, "myorg/r"))
+		}
+		writeJSON(t, w, items)
+	})
+	issues, err := b.Search(context.Background(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+}
+
+func TestGetCommentsServerCapBelowPageSize(t *testing.T) {
+	const serverMax, total = 2, 5
+	b := newTestBackend(t, scope{Repos: []string{"owner/repo"}}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/owner/repo/issues/1":
+			writeJSON(t, w, sampleItem(1, "owner/repo"))
+		case "/api/v1/repos/owner/repo/issues/1/comments":
+			w.Header().Set("X-Total-Count", strconv.Itoa(total))
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			var items []commentItem
+			for n := (page-1)*serverMax + 1; n <= min(page*serverMax, total); n++ {
+				items = append(items, commentItem{User: giteaUserRef{Login: "bob"}, Body: "c" + strconv.Itoa(n)})
+			}
+			writeJSON(t, w, items)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	})
+	issue, err := b.Get(context.Background(), "owner/repo#1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issue.Comments) != total {
+		t.Fatalf("expected %d comments, got %d", total, len(issue.Comments))
 	}
 }
 

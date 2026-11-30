@@ -8,6 +8,7 @@ package gitea
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -186,22 +187,11 @@ func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) 
 		return nil, fmt.Errorf("invalid repo %q: want owner/repo", project)
 	}
 
-	var issues []core.Issue
-	for page := 1; ; page++ {
-		var items []issueItem
-		if err := b.client.getJSON(ctx, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), pageParams(vals, page, pageSize), &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			if it.PullRequest != nil {
-				continue
-			}
-			issues = append(issues, b.convertItem(it))
-		}
-		if len(items) < pageSize {
-			return issues, nil
-		}
+	items, err := fetchPages[issueItem](ctx, b.client, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), vals)
+	if err != nil {
+		return nil, err
 	}
+	return b.issuesFromItems(items), nil
 }
 
 func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]core.Issue, error) {
@@ -214,20 +204,41 @@ func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]co
 	}
 	vals.Set("owner", org)
 
+	items, err := fetchPages[issueItem](ctx, b.client, "/repos/issues/search", vals)
+	if err != nil {
+		return nil, err
+	}
+	return b.issuesFromItems(items), nil
+}
+
+// issuesFromItems converts API items to issues, dropping pull requests.
+func (b *Backend) issuesFromItems(items []issueItem) []core.Issue {
 	var issues []core.Issue
+	for _, it := range items {
+		if it.PullRequest != nil {
+			continue
+		}
+		issues = append(issues, b.convertItem(it))
+	}
+	return issues
+}
+
+// fetchPages reads every page of a list endpoint. It does not assume that a
+// page shorter than pageSize is the last one: the server's
+// [api] MAX_RESPONSE_ITEMS can be lower than the page size we ask for and
+// silently shortens every page. It stops when X-Total-Count says everything
+// has been read, or, when the server sends no usable total, on an empty page.
+func fetchPages[T any](ctx context.Context, c *client, path string, vals url.Values) ([]T, error) {
+	var all []T
 	for page := 1; ; page++ {
-		var items []issueItem
-		if err := b.client.getJSON(ctx, "/repos/issues/search", pageParams(vals, page, pageSize), &items); err != nil {
+		var items []T
+		total, err := c.getJSONPage(ctx, path, pageParams(vals, page, pageSize), &items)
+		if err != nil {
 			return nil, err
 		}
-		for _, it := range items {
-			if it.PullRequest != nil {
-				continue
-			}
-			issues = append(issues, b.convertItem(it))
-		}
-		if len(items) < pageSize {
-			return issues, nil
+		all = append(all, items...)
+		if len(items) == 0 || (total >= 0 && len(all) >= total) {
+			return all, nil
 		}
 	}
 }
@@ -260,20 +271,15 @@ func (b *Backend) Get(ctx context.Context, key string, withComments bool) (*core
 }
 
 func (b *Backend) getComments(ctx context.Context, owner, repo, number string) ([]core.Comment, error) {
-	var comments []core.Comment
-	for page := 1; ; page++ {
-		vals := pageParams(nil, page, pageSize)
-		var items []commentItem
-		if err := b.client.getJSON(ctx, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), vals, &items); err != nil {
-			return nil, err
-		}
-		for _, c := range items {
-			comments = append(comments, core.Comment{Author: c.User.Login, Created: c.CreatedAt, Body: c.Body})
-		}
-		if len(items) < pageSize {
-			return comments, nil
-		}
+	items, err := fetchPages[commentItem](ctx, b.client, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), nil)
+	if err != nil {
+		return nil, err
 	}
+	comments := make([]core.Comment, 0, len(items))
+	for _, c := range items {
+		comments = append(comments, core.Comment{Author: c.User.Login, Created: c.CreatedAt, Body: c.Body})
+	}
+	return comments, nil
 }
 
 type giteaLabel struct {
