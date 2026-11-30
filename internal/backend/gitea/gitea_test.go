@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,5 +320,56 @@ func TestCheckUnauthenticated(t *testing.T) {
 	}
 	if gotPath != "/api/v1/version" {
 		t.Errorf("expected /api/v1/version, got %s", gotPath)
+	}
+}
+
+// With X-Total-Count, pages after the first are fetched concurrently, using
+// the server's capped page size, and the result keeps the server's order.
+func TestSearchConcurrentPages(t *testing.T) {
+	const serverMax, total = 30, 200
+	var mu sync.Mutex
+	var pages []int
+	var inFlight, maxInFlight atomic.Int32
+	b := newTestBackend(t, scope{Repos: []string{"owner/repo"}}, func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if got := r.URL.Query().Get("limit"); got != strconv.Itoa(pageSize) {
+			t.Errorf("limit = %s, want the requested %d on every page", got, pageSize)
+		}
+		mu.Lock()
+		pages = append(pages, page)
+		mu.Unlock()
+		var items []issueItem
+		for n := (page-1)*serverMax + 1; n <= min(page*serverMax, total); n++ {
+			items = append(items, sampleItem(n, "owner/repo"))
+		}
+		w.Header().Set("X-Total-Count", strconv.Itoa(total))
+		writeJSON(t, w, items)
+	})
+	b.workers = 4
+
+	issues, err := b.Search(context.Background(), core.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != total {
+		t.Fatalf("expected %d issues, got %d", total, len(issues))
+	}
+	for i, is := range issues {
+		if want := "owner/repo#" + strconv.Itoa(i+1); is.Key != want {
+			t.Fatalf("issue %d is %s, want %s: the server's order was not kept", i, is.Key, want)
+		}
+	}
+	slices.Sort(pages)
+	if want := []int{1, 2, 3, 4, 5, 6, 7}; !slices.Equal(pages, want) {
+		t.Errorf("pages = %v, want %v", pages, want)
+	}
+	if m := maxInFlight.Load(); m < 2 || m > 4 {
+		t.Errorf("max concurrent requests = %d, want between 2 and 4", m)
 	}
 }

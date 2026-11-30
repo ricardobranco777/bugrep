@@ -19,6 +19,7 @@ import (
 	"github.com/ricardobranco777/bugrep/internal/config"
 	"github.com/ricardobranco777/bugrep/internal/core"
 	"github.com/ricardobranco777/bugrep/internal/httpx"
+	"github.com/ricardobranco777/bugrep/internal/paging"
 )
 
 func init() {
@@ -29,10 +30,11 @@ func init() {
 // Backend is the Gitea/Forgejo tracker implementation. typ is "gitea" or
 // "forgejo", exactly as configured, since they're otherwise identical.
 type Backend struct {
-	name   string
-	typ    string
-	client *client
-	scope  scope
+	name    string
+	typ     string
+	client  *client
+	scope   scope
+	workers int // pages fetched at once; see paging.All
 
 	meOnce  sync.Once
 	meLogin string
@@ -61,7 +63,8 @@ func New(_ context.Context, name string, tc config.TrackerConfig, httpOpts httpx
 			baseURL: strings.TrimSuffix(tc.URL, "/"),
 			token:   token,
 		},
-		scope: scope{Orgs: tc.Orgs, Repos: tc.Repos},
+		scope:   scope{Orgs: tc.Orgs, Repos: tc.Repos},
+		workers: tc.Workers(),
 	}, nil
 }
 
@@ -187,7 +190,7 @@ func (b *Backend) searchRepo(ctx context.Context, project string, q core.Query) 
 		return nil, fmt.Errorf("invalid repo %q: want owner/repo", project)
 	}
 
-	items, err := fetchPages[issueItem](ctx, b.client, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), vals)
+	items, err := fetchPages[issueItem](ctx, b.client, b.workers, fmt.Sprintf("/repos/%s/%s/issues", owner, repo), vals)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +207,7 @@ func (b *Backend) searchOrg(ctx context.Context, org string, q core.Query) ([]co
 	}
 	vals.Set("owner", org)
 
-	items, err := fetchPages[issueItem](ctx, b.client, "/repos/issues/search", vals)
+	items, err := fetchPages[issueItem](ctx, b.client, b.workers, "/repos/issues/search", vals)
 	if err != nil {
 		return nil, err
 	}
@@ -223,24 +226,19 @@ func (b *Backend) issuesFromItems(items []issueItem) []core.Issue {
 	return issues
 }
 
-// fetchPages reads every page of a list endpoint. It does not assume that a
-// page shorter than pageSize is the last one: the server's
-// [api] MAX_RESPONSE_ITEMS can be lower than the page size we ask for and
-// silently shortens every page. It stops when X-Total-Count says everything
-// has been read, or, when the server sends no usable total, on an empty page.
-func fetchPages[T any](ctx context.Context, c *client, path string, vals url.Values) ([]T, error) {
-	var all []T
-	for page := 1; ; page++ {
+// fetchPages reads every page of a list endpoint with paging.All: pages are
+// fetched concurrently when the server sends X-Total-Count, and one at a time
+// until an empty page otherwise. Gitea caps the requested page size at
+// [api] MAX_RESPONSE_ITEMS, so the first page's size is the real one.
+func fetchPages[T any](ctx context.Context, c *client, workers int, path string, vals url.Values) ([]T, error) {
+	return paging.All(ctx, workers, func(ctx context.Context, r paging.Request) (paging.Page[T], error) {
 		var items []T
-		total, err := c.getJSONPage(ctx, path, pageParams(vals, page, pageSize), &items)
+		total, err := c.getJSONPage(ctx, path, pageParams(vals, r.Index+1, pageSize), &items)
 		if err != nil {
-			return nil, err
+			return paging.Page[T]{}, err
 		}
-		all = append(all, items...)
-		if len(items) == 0 || (total >= 0 && len(all) >= total) {
-			return all, nil
-		}
-	}
+		return paging.Page[T]{Items: items, Total: total}, nil
+	})
 }
 
 // Get fetches a single issue by its "owner/repo#number" key.
@@ -271,7 +269,7 @@ func (b *Backend) Get(ctx context.Context, key string, withComments bool) (*core
 }
 
 func (b *Backend) getComments(ctx context.Context, owner, repo, number string) ([]core.Comment, error) {
-	items, err := fetchPages[commentItem](ctx, b.client, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), nil)
+	items, err := fetchPages[commentItem](ctx, b.client, b.workers, fmt.Sprintf("/repos/%s/%s/issues/%s/comments", owner, repo, number), nil)
 	if err != nil {
 		return nil, err
 	}
