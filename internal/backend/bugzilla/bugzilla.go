@@ -126,8 +126,13 @@ func (b *Backend) resolveMe(ctx context.Context) (string, error) {
 
 const pageSize = 100
 
-// Search runs q against /rest/bug, paginating with limit/offset until a
-// page comes back short.
+// Search runs q against /rest/bug, paginating with limit/offset.
+//
+// The page size is only a request: Bugzilla caps `limit` at an admin-set
+// maximum, and bugzilla.redhat.com always answers with 20 bugs whatever limit
+// is asked for. So the loop advances offset by the number of bugs actually
+// received, and treats only an empty page, or reaching the server's
+// total_matches when it sends one, as the end. A short page proves nothing.
 func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error) {
 	resolved := q
 	if q.Raw == "" {
@@ -154,24 +159,41 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	vals.Set("include_fields", strings.Join(bugzillaFields, ","))
 
 	var issues []core.Issue
-	for offset := 0; ; offset += pageSize {
+	for offset := 0; ; {
 		pageVals := vals.Clone()
 		pageVals.Set("limit", strconv.Itoa(pageSize))
 		pageVals.Set("offset", strconv.Itoa(offset))
 
 		var resp struct {
-			Bugs []bzBug `json:"bugs"`
+			Bugs         []bzBug `json:"bugs"`
+			TotalMatches *int    `json:"total_matches"` // Red Hat's fork only
 		}
 		if err := b.client.getJSON(ctx, "/rest/bug", pageVals, &resp); err != nil {
-			return nil, fmt.Errorf("searching: %w", err)
+			return nil, fmt.Errorf("searching: %w", withSearchHint(err))
+		}
+		if len(resp.Bugs) == 0 {
+			return issues, nil
 		}
 		for _, bug := range resp.Bugs {
 			issues = append(issues, b.convertBug(bug))
 		}
-		if len(resp.Bugs) < pageSize {
+		offset += len(resp.Bugs)
+		if resp.TotalMatches != nil && offset >= *resp.TotalMatches {
 			return issues, nil
 		}
 	}
+}
+
+// withSearchHint adds advice to the error bugzilla.redhat.com returns for a
+// search without any criteria ("You may not search, or create saved
+// searches, without any search terms."). bugrep only sends sorting and
+// paging parameters when no filter is given, for example `--state all` on
+// its own, and such a search would cover the whole tracker anyway.
+func withSearchHint(err error) error {
+	if strings.Contains(err.Error(), "without any search terms") {
+		return fmt.Errorf("%w (this server needs at least one filter: try --project, --since, --label or search text)", err)
+	}
+	return err
 }
 
 // Get fetches a single bug by its numeric id.
