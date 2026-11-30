@@ -66,6 +66,7 @@ state = "open"
 type = "bugzilla"
 url = "https://bugzilla.redhat.com"
 api_key_env = "RHBZ_API_KEY"        # optional: public bugs work anonymously
+concurrency = 8                     # optional: result pages fetched at once (default 4)
 
 [trackers.jira-work]
 type = "jira"
@@ -109,6 +110,20 @@ bugrep never searches an entire GitHub/GitLab/Gitea/Forgejo instance or all
 of Launchpad — those backends require an explicit scope, as shown above.
 Bugzilla, Jira and Redmine have no such requirement, since they're normally
 one self-contained instance already.
+
+### Concurrent paging
+
+When a tracker reports how many issues match, bugrep reads the first page of
+results and then fetches the rest in parallel, `concurrency` pages at a time
+(default 4, at most 16; `concurrency = 1` reads one page at a time). This
+applies to Bugzilla (Red Hat's fork, the only one that reports a total),
+Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center. Jira Cloud,
+GitHub and Launchpad, and Bugzilla instances that don't report a total, read
+one page at a time.
+
+`--timeout` limits the whole search on each tracker, not each request. Red
+Hat's Bugzilla returns only 20 bugs per page, so a broad search there may
+need a higher `concurrency`, a longer `--timeout`, or a narrower query.
 
 ### Credentials
 
