@@ -179,3 +179,68 @@ make cover       # coverage report
 ```
 
 See `GNUmakefile` for the full target list.
+
+### Adding a new bug tracker
+
+Each tracker type is one package under `internal/backend/<name>/` that
+implements the `core.Backend` interface (see `internal/core/types.go`):
+
+```go
+type Backend interface {
+	Name() string
+	Type() string
+	Search(ctx context.Context, q Query) ([]Issue, error)
+	Get(ctx context.Context, key string, withComments bool) (*Issue, error)
+	Check(ctx context.Context) error
+	Capabilities() Caps
+}
+```
+
+The existing backends all follow the same layout — `internal/backend/github`
+is a good one to copy:
+
+- `<name>.go` — the `Backend` struct, a `New` constructor taking the
+  instance's `config.TrackerConfig` plus `httpx.Options`, and the conversion
+  of native API responses into `core.Issue`.
+- `client.go` — a thin wrapper around `httpx.NewClient(httpOpts)` (which
+  gives you timeouts, retries on 429/5xx and `--debug` logging with
+  credentials redacted) that sets auth headers and turns non-2xx responses
+  into readable errors.
+- `translate.go` — turns a `core.Query` into the tracker's native search
+  parameters. Enforce any configured scope even when `q.Raw` is set, and
+  resolve `Assignee == "me"` to the tracker's own syntax.
+- `<name>_test.go` / `translate_test.go` — tests run against an
+  `httptest.Server`, constructing the `Backend` struct directly rather than
+  going through `New`.
+
+Then wire it up:
+
+1. Call `backend.Register("<type>", New)` from the package's `init()` (see
+   `internal/backend/registry.go`). If another tracker shares the same API
+   shape, register both type names from one `init()` — the `gitea` package
+   does this for `"gitea"` and `"forgejo"`.
+2. Blank-import the package in `internal/cli/root.go` next to the others.
+3. If the tracker needs new config fields (scope, credentials), add them to
+   `config.TrackerConfig`, enforce them in `Config.Validate()` (unknown
+   types are rejected there), and document them in `config.StarterTemplate`
+   and the Configuration section above. Resolve credentials with
+   `config.ResolveCredential`.
+
+Conventions to keep:
+
+- Normalize native statuses to `StateOpen`/`StateClosed` and keep the
+  tracker's own status string in `Issue.Status`. Fields a tracker doesn't
+  support stay zero-valued; anything worth keeping goes into `Issue.Extra`
+  (it shows up in JSON output).
+- `Issue.Key` is tracker-native (`"PROJ-123"`, `"owner/repo#42"`); the
+  `"<tracker>#<key>"` reference users type comes for free via `Issue.Ref()`.
+- Never search a whole multi-tenant instance: require a scope in
+  `Validate()` and re-apply it in every query.
+- When the per-tracker timeout expires mid-paging, return the results read
+  so far via `core.Partial` (or `core.Tally` when a search fans out over
+  several targets). If the API reports a total match count, use `paging.All`
+  so remaining pages are fetched concurrently.
+- Be honest in `Capabilities()` about which `Query` filters the tracker
+  applies natively.
+
+Finish with `make check`.
