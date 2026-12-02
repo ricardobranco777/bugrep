@@ -110,8 +110,8 @@ targets = ["ubuntu/+source/linux"]  # a distro, a distro source package, or a pr
 type = "bts"                        # or "debbugs"; both share one implementation
 url = "https://bugs.debian.org"     # or a direct .../cgi-bin/soap.cgi endpoint
 user = "me@debian.org"              # optional: your email (resolves "me", default owner/maintainer scope, UDD)
-packages = ["src:linux"]            # optional: default package scope (binary name or "src:"-prefixed)
-udd = true                          # optional: also search UDD for packages you maintain/upload (requires user)
+# packages = ["src:linux"]          # optional: restrict searches to these packages (binary name or "src:"-prefixed)
+udd = true                          # optional: search UDD for packages you maintain/upload (when packages is unset; requires user)
 # udd_ignore_sponsor = true         # optional: exclude sponsored/NMU uploads from UDD (default true)
 # ignore_pending = false            # optional: hide "pending-fixed" bugs from open searches
 ```
@@ -127,22 +127,70 @@ The `debbugs`/`bts` backend talks to a Debbugs instance's SOAP API
 (`cgi-bin/soap.cgi`), e.g. bugs.debian.org or debbugs.gnu.org. It's
 read-only and anonymous; `user` is your email address, used to resolve
 `--assignee me`/`--reporter me`, as the default owner/maintainer scope when
-no filter is given, and as the `email1` parameter for UDD queries.
+no package or reporter filter is given, and as the `email1` parameter for
+UDD queries.
 
 `-p` takes a binary package name or a `src:`-prefixed source package and
-covers both binary and source packages. With `udd = true`, bugs in every
-package you maintain or upload are included as well (sponsored/NMU uploads
-are excluded unless `udd_ignore_sponsor = false`). `--raw` accepts a
-`get_bugs` query string such as `--raw "package=apt&severity=serious&archive=both"`.
+covers both binary and source packages. When `packages` is set in config,
+searches (including `-l` and `--raw`) stay within that package scope (a bare
+`-p linux` under `packages = ["src:linux"]` narrows to `src:linux` rather
+than widening to binary `linux`); when `packages` is unset and `udd = true`,
+open searches union `owner`/`maint` SOAP queries with UDD's view of every
+package you maintain or upload (sponsored/NMU uploads are excluded unless
+`udd_ignore_sponsor = false`). `--raw` accepts a `get_bugs` query string
+such as `--raw "package=apt&severity=serious&archive=both"` (`-p` can supply
+the package scope when `--raw` omits `package`/`src`/`affects`, and combining
+`-p` with a raw scope key is rejected since Debbugs ORs repeated keys).
 
 An unfiltered search (no `-p`, `-a`, `-r`, `-l`, configured `packages`,
 `user` or `udd`) can't be sent to Debbugs as-is — `get_bugs` requires at
-least one selective key — so bugrep falls back to the newest 500 bugs and
-implicitly limits the search to bugs updated in the last 30 days, printing
-a warning. Pass `--since`/`--created-since` to choose your own window, or a
-filter to narrow the search server-side. Bug status records are hydrated in
-concurrent batches of 200 (`concurrency` workers), newest bugs first, so a
-`--timeout` keeps the newest results.
+least one selective key — so bugrep always warns and inspects only the
+newest 500 bugs (defaulting to those updated in the last 30 days unless
+`--since`/`--created-since` is given); pass a selective filter to search
+older bugs. Discovery sub-queries and `get_status` batches (200 bugs each)
+run up to `concurrency` requests in parallel, newest bugs first, so a
+`--timeout` keeps the newest results. As with GitLab, Gitea/Forgejo and
+Launchpad fan-out searches, if one discovery sub-query fails for a
+non-timeout reason while others succeed, bugrep logs a warning to `stderr`
+and returns the surviving results (exiting 0; only `--timeout` triggers
+exit status 2, or exit 1 when every discovery query fails).
+
+Example searches against bugs.debian.org (tracker named `debian`):
+
+```sh
+# Recently active bugs in the kernel source package. Raise --timeout: the
+# default 20s is too short to hydrate src:linux's thousands of open bugs,
+# and you'll get the newest ones plus an "incomplete" warning (exit 2).
+bugrep search -t debian -p src:linux --since 12w --timeout 120s
+
+# Pinpoint one bug by its subject text (all words must match; subject,
+# summary, package and source are searched case-insensitively).
+bugrep search -t debian -p linux "CONFIG_SND_USB_AUDIO_MIDI_V2"
+
+# Combine package, tags and text; tags are ANDed (bug must have them all).
+bugrep search -t debian -p src:linux -l patch --timeout 120s
+
+# Follow a reassigned bug: #1040254 was filed against
+# xserver-xorg-video-nouveau but is now owned by libgl1-mesa-dri, so search
+# the package it's currently assigned to.
+bugrep search -t debian -p libgl1-mesa-dri "Caught signal 11"
+
+# Find ITPs and other reports from one submitter.
+bugrep search -t debian -r someone@debian.org
+bugrep search -t debian -p wnpp "golang-github-distribution"
+
+# Closed bugs: -s closed also scans the archive index, which holds a much
+# larger set of bugs to hydrate on big packages. Keep it to smaller packages
+# or raise --timeout and use --since/--created-since to post-filter.
+bugrep search -t debian -p xserver-xorg-video-nouveau -s closed --timeout 120s
+
+# Native get_bugs passthrough (keys are ANDed, repeated values ORed).
+bugrep search -t debian --raw "package=wnpp&severity=wishlist&submitter=rafael@rcpassos.me"
+
+# One bug with its full log: the first message becomes the body, later
+# messages become comments.
+bugrep show debian#1093775 --comments
+```
 
 ### Concurrent paging
 
@@ -150,7 +198,8 @@ When a tracker reports how many issues match, bugrep reads the first page of
 results and then fetches the rest in parallel, `concurrency` pages at a time
 (default 4, at most 16; `concurrency = 1` reads one page at a time). This
 applies to Bugzilla (Red Hat's fork, the only one that reports a total),
-Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center. Jira Cloud,
+Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center; Debbugs uses
+`concurrency` to hydrate `get_status` batches in parallel. Jira Cloud,
 GitHub and Launchpad, and Bugzilla instances that don't report a total, read
 one page at a time.
 
