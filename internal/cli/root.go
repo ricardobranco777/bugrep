@@ -19,6 +19,7 @@ import (
 	// Backend implementations register themselves via init(); import each
 	// for its side effect as it's added.
 	_ "github.com/ricardobranco777/bugrep/internal/backend/bugzilla"
+	_ "github.com/ricardobranco777/bugrep/internal/backend/debbugs"
 	_ "github.com/ricardobranco777/bugrep/internal/backend/gitea"
 	_ "github.com/ricardobranco777/bugrep/internal/backend/github"
 	_ "github.com/ricardobranco777/bugrep/internal/backend/gitlab"
@@ -43,7 +44,7 @@ var g globals
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "bugrep",
-		Short:         "Search Bugzilla, Jira, Redmine, GitHub and GitLab issues from one CLI",
+		Short:         "Search Bugzilla, Jira, Redmine, GitHub, GitLab and Debian BTS issues from one CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

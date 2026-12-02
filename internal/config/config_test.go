@@ -93,10 +93,76 @@ func TestValidateUnknownDefaultTracker(t *testing.T) {
 
 func TestValidateUnknownType(t *testing.T) {
 	cfg := &Config{Trackers: map[string]TrackerConfig{
-		"x": {Type: "launchpad", URL: "https://launchpad.net"},
+		"x": {Type: "roundup", URL: "https://bugs.example.org"},
 	}}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for unknown tracker type")
+	}
+}
+
+func TestValidateDebbugs(t *testing.T) {
+	for _, typ := range []string{"debbugs", "bts"} {
+		// Scope is optional: no packages, user or udd required.
+		cfg := &Config{Trackers: map[string]TrackerConfig{
+			"debian": {Type: typ, URL: "https://bugs.debian.org"},
+		}}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s: unexpected error: %v", typ, err)
+		}
+	}
+}
+
+func TestValidateDebbugsRequiresURL(t *testing.T) {
+	cfg := &Config{Trackers: map[string]TrackerConfig{
+		"debian": {Type: "bts"},
+	}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for debbugs tracker without url")
+	}
+}
+
+func TestValidateDebbugsUDDRequiresUser(t *testing.T) {
+	cfg := &Config{Trackers: map[string]TrackerConfig{
+		"debian": {Type: "debbugs", URL: "https://bugs.debian.org", UDD: true},
+	}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for udd = true without user")
+	}
+	cfg.Trackers["debian"] = TrackerConfig{
+		Type: "debbugs", URL: "https://bugs.debian.org", UDD: true, User: "me@debian.org",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unexpected error for udd = true with user: %v", err)
+	}
+}
+
+func TestLoadDebbugs(t *testing.T) {
+	path := writeTemp(t, `
+[trackers.debian]
+type = "bts"
+url = "https://bugs.debian.org"
+user = "me@debian.org"
+packages = ["linux", "src:apt"]
+udd = true
+udd_ignore_sponsor = false
+ignore_pending = true
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := cfg.Trackers["debian"]
+	if tc.Type != "bts" || tc.User != "me@debian.org" {
+		t.Errorf("got %+v", tc)
+	}
+	if len(tc.Packages) != 2 || tc.Packages[1] != "src:apt" {
+		t.Errorf("packages: got %v", tc.Packages)
+	}
+	if !tc.UDD || !tc.IgnorePending {
+		t.Errorf("udd/ignore_pending not decoded: %+v", tc)
+	}
+	if tc.UDDIgnoreSponsor == nil || *tc.UDDIgnoreSponsor {
+		t.Errorf("udd_ignore_sponsor: got %v, want false", tc.UDDIgnoreSponsor)
 	}
 }
 
