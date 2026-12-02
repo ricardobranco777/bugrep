@@ -38,7 +38,7 @@ The config file needs to be mounted in, as shown above (or point `BUGREP_CONFIG`
 ## Quick start
 
 ```sh
-bugrep config init          # write a starter config to $XDG_CONFIG_HOME/bugrep/config.toml
+bugrep config init          # write a default config for the open Linux distro trackers to $XDG_CONFIG_HOME/bugrep/config.toml
 $EDITOR ~/.config/bugrep/config.toml
 bugrep trackers list
 bugrep trackers test
@@ -156,7 +156,7 @@ anonymous. Jira always requires credentials.
 | `bugrep open <ref>` | open an issue in `$BROWSER` |
 | `bugrep trackers list` | list configured instances |
 | `bugrep trackers test [name...]` | check connectivity and authentication |
-| `bugrep config init` | write a starter config file |
+| `bugrep config init` | write a default config for the open Linux distro trackers |
 | `bugrep completion <shell>` | generate a shell completion script (bash/zsh/fish/powershell) |
 
 An issue reference (`<ref>` above) is `<tracker>#<key>`, e.g. `rhbz#2234567`,

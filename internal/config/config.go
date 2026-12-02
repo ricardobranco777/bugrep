@@ -203,48 +203,82 @@ func warnIfPermissive(path string) error {
 	return nil
 }
 
-// StarterTemplate is written by `bugrep config init` as a starting point;
-// every tracker in it is commented out.
+// StarterTemplate is written by `bugrep config init`. It is a ready-to-use
+// config for the public bug trackers of major Linux distributions; all of
+// them work anonymously except Jira, which is commented out.
 const StarterTemplate = `# bugrep configuration — see https://github.com/ricardobranco777/bugrep
 #
-# Uncomment and fill in the trackers you want to search, then run
-# ` + "`bugrep trackers test`" + ` to check connectivity and authentication.
+# Default config for searching the open Linux distribution bug trackers.
+# Run ` + "`bugrep trackers test`" + ` to check which instances are reachable.
+#
+# Everything enabled here works anonymously against public data. Credentials
+# are optional: they raise rate limits and expose private bugs. Put them in
+# the environment (api_key_env / token_env), never in this file if you can
+# avoid it.
+#
+# Instance names double as ref prefixes: ` + "`bugrep show brc#2234567`" + `.
 
-# default_trackers = ["rhbz", "gh"]
+# Searched when no -t/--tracker flag is given. Add more names to widen it.
+default_trackers = ["brc", "bsc", "alpine", "lp"]
 
 [defaults]
 state = "open"
 
-# [trackers.rhbz]
-# type = "bugzilla"
-# url = "https://bugzilla.redhat.com"
+# --- Red Hat family: RHEL, Fedora, CentOS Stream, EPEL -------------------
+# Narrow with e.g. ` + "`-p Fedora`" + ` or ` + "`-p \"Red Hat Enterprise Linux 9\"`" + `.
+[trackers.brc]
+type = "bugzilla"
+url = "https://bugzilla.redhat.com"
 # api_key_env = "RHBZ_API_KEY"
 
-# [trackers.jira-work]
-# type = "jira"
-# url = "https://example.atlassian.net"
-# flavor = "cloud"                      # cloud | server (Data Center = server)
-# user = "me@example.com"
-# token_env = "JIRA_TOKEN"
+# --- SUSE family: openSUSE and SUSE Linux Enterprise ---------------------
+[trackers.bsc]
+type = "bugzilla"
+url = "https://bugzilla.suse.com"
+# api_key_env = "BSC_API_KEY"
+# user = "you@example.com"      # needed for --assignee/--reporter me: this instance has no /rest/whoami
 
+# SUSE feature requests ("jsc#SLE-12345"). Jira always needs a SUSE account.
+# [trackers.jsc]
+# type = "jira"
+# url = "https://jira.suse.com"
+# flavor = "server"
+# token_env = "SUSE_JIRA_TOKEN"
+
+# --- Debian family -------------------------------------------------------
+# Ubuntu bugs live on Launchpad (anonymous only). Targets are a distro, a
+# distro source package, or a project; add more source packages as needed.
+[trackers.lp]
+type = "launchpad"
+url = "https://api.launchpad.net/1.0"
+targets = ["ubuntu", "ubuntu/+source/linux"]
+
+# --- Independent distributions -------------------------------------------
+[trackers.alpine]
+type = "gitlab"
+url = "https://gitlab.alpinelinux.org"
+# token_env = "ALPINE_GITLAB_TOKEN"
+projects = ["alpine/aports"]   # all Alpine packages, including the kernel, live in this one repo
+
+[trackers.arch]
+type = "gitlab"
+url = "https://gitlab.archlinux.org"
+# token_env = "ARCH_GITLAB_TOKEN"
+groups = ["archlinux/packaging/packages"]
+projects = ["archlinux/pacman"]
+
+[trackers.gentoo]
+type = "bugzilla"
+url = "https://bugs.gentoo.org"
+
+# Not covered because bugrep has no backend for them: Debian (debbugs) and
+# Rocky Linux / AlmaLinux (Mantis).
+
+# --- Your own trackers ---------------------------------------------------
 # [trackers.redmine]
 # type = "redmine"
 # url = "https://redmine.example.org"
 # api_key_env = "REDMINE_API_KEY"
-
-# [trackers.gh]
-# type = "github"
-# url = "https://api.github.com"        # or your GitHub Enterprise URL
-# token_env = "GITHUB_TOKEN"
-# orgs = ["myorg"]
-# repos = ["otherowner/repo"]
-
-# [trackers.gl]
-# type = "gitlab"
-# url = "https://gitlab.com"
-# token_env = "GITLAB_TOKEN"
-# groups = ["mygroup"]
-# projects = ["other/project"]
 `
 
 // WriteStarter writes StarterTemplate to path, creating parent directories
