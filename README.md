@@ -144,13 +144,51 @@ filter to narrow the search server-side. Bug status records are hydrated in
 concurrent batches of 200 (`concurrency` workers), newest bugs first, so a
 `--timeout` keeps the newest results.
 
+Example searches against bugs.debian.org (tracker named `debian`):
+
+```sh
+# Recently active bugs in the kernel source package. Raise --timeout: the
+# default 20s is too short to hydrate src:linux's thousands of open bugs,
+# and you'll get the newest ones plus an "incomplete" warning (exit 2).
+bugrep search -t debian -p src:linux --since 12w --timeout 120s
+
+# Pinpoint one bug by its subject text (all words must match; subject,
+# summary, package and source are searched case-insensitively).
+bugrep search -t debian -p linux "CONFIG_SND_USB_AUDIO_MIDI_V2"
+
+# Combine package, tags and text; tags are ANDed (bug must have them all).
+bugrep search -t debian -p src:linux -l patch --timeout 120s
+
+# Follow a reassigned bug: #1040254 was filed against
+# xserver-xorg-video-nouveau but is now owned by libgl1-mesa-dri, so search
+# the package it's currently assigned to.
+bugrep search -t debian -p libgl1-mesa-dri "Caught signal 11"
+
+# Find ITPs and other reports from one submitter.
+bugrep search -t debian -r someone@debian.org
+bugrep search -t debian -p wnpp "golang-github-distribution"
+
+# Closed bugs: -s closed also scans the archive index, which holds a much
+# larger set of bugs to hydrate on big packages. Keep it to smaller packages
+# or raise --timeout and use --since/--created-since to post-filter.
+bugrep search -t debian -p xserver-xorg-video-nouveau -s closed --timeout 120s
+
+# Native get_bugs passthrough (keys are ANDed, repeated values ORed).
+bugrep search -t debian --raw "package=wnpp&severity=wishlist&submitter=rafael@rcpassos.me"
+
+# One bug with its full log: the first message becomes the body, later
+# messages become comments.
+bugrep show debian#1093775 --comments
+```
+
 ### Concurrent paging
 
 When a tracker reports how many issues match, bugrep reads the first page of
 results and then fetches the rest in parallel, `concurrency` pages at a time
 (default 4, at most 16; `concurrency = 1` reads one page at a time). This
 applies to Bugzilla (Red Hat's fork, the only one that reports a total),
-Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center. Jira Cloud,
+Gitea/Forgejo, GitLab, Redmine and Jira Server/Data Center; Debbugs uses
+`concurrency` to hydrate `get_status` batches in parallel. Jira Cloud,
 GitHub and Launchpad, and Bugzilla instances that don't report a total, read
 one page at a time.
 
