@@ -45,7 +45,10 @@ type TrackerConfig struct {
 	TokenKeyring string   `toml:"token_keyring"`
 	Token        string   `toml:"token"`
 
-	User string `toml:"user"` // Jira Cloud email / Jira Server username
+	// Jira Cloud email / Jira Server username; Debbugs/BTS email address
+	// (resolves "me", provides the default owner/maintainer scope, and is
+	// the UDD email1 parameter).
+	User string `toml:"user"`
 
 	// GitHub/Gitea/Forgejo scope: at least one of these is required.
 	Orgs  []string `toml:"orgs"`
@@ -60,14 +63,23 @@ type TrackerConfig struct {
 	// package ("ubuntu/+source/linux"), or a project ("inkscape").
 	Targets []string `toml:"targets"`
 
+	// Debbugs/BTS scope and behavior. All optional: a debbugs tracker with
+	// no packages and no user falls back to searching the newest bugs.
+	Packages         []string `toml:"packages"`           // binary ("linux") or source ("src:linux") package scope
+	UDD              bool     `toml:"udd"`                // also search UDD for packages maintained/uploaded by user
+	UDDURL           string   `toml:"udd_url"`            // UDD endpoint override (default https://udd.debian.org/bugs/)
+	UDDIgnoreSponsor *bool    `toml:"udd_ignore_sponsor"` // exclude sponsored/NMU uploads from UDD results (default true)
+	IgnorePending    bool     `toml:"ignore_pending"`     // exclude "pending-fixed" bugs from open searches
+
 	// Per-instance default filters, e.g. {product = "Fedora"}.
 	Defaults map[string]string `toml:"defaults"`
 
-	// Concurrency is how many result pages are fetched from this instance
-	// at once (1 disables concurrent paging; 0 means paging.DefaultWorkers).
-	// It applies to backends whose API reports the total number of matches:
-	// Bugzilla (Red Hat's fork), Gitea/Forgejo, GitLab, Redmine and Jira
-	// Server/Data Center. It is ignored elsewhere.
+	// Concurrency is how many result pages (or Debbugs discovery /
+	// get_status requests) are fetched from this instance at once (1
+	// disables concurrent fetching; 0 means paging.DefaultWorkers). It
+	// applies to Debbugs/BTS and to backends whose API reports the total
+	// number of matches: Bugzilla (Red Hat's fork), Gitea/Forgejo, GitLab,
+	// Redmine and Jira Server/Data Center. It is ignored elsewhere.
 	Concurrency int `toml:"concurrency"`
 }
 
@@ -168,6 +180,10 @@ func (c *Config) Validate() error {
 			if len(tc.Targets) == 0 {
 				return fmt.Errorf("tracker %q: launchpad instances must set targets; there is no site-wide search", name)
 			}
+		case "debbugs", "bts":
+			if tc.UDD && tc.User == "" {
+				return fmt.Errorf("tracker %q: udd = true requires user (email) to be set", name)
+			}
 		case "bugzilla", "redmine":
 			// no required scope
 		default:
@@ -246,6 +262,16 @@ url = "https://bugzilla.suse.com"
 # token_env = "SUSE_JIRA_TOKEN"
 
 # --- Debian family -------------------------------------------------------
+# [trackers.debian]
+# type = "bts"                            # or "debbugs"; both share one implementation
+# url = "https://bugs.debian.org"         # or a direct .../cgi-bin/soap.cgi endpoint
+# user = "me@debian.org"                  # your email: resolves "me", scopes searches to you, enables UDD
+# packages = ["src:linux"]                # optional default package scope (binary name or "src:"-prefixed)
+# udd = true                              # search UDD for packages you maintain/upload (when packages is unset; requires user)
+# udd_ignore_sponsor = true               # exclude sponsored/NMU uploads from UDD results (default true)
+# ignore_pending = false                  # hide "pending-fixed" bugs from open searches
+
+# --- Ubuntu family -------------------------------------------------------
 # Ubuntu bugs live on Launchpad (anonymous only). Targets are a distro, a
 # distro source package, or a project; add more source packages as needed.
 [trackers.lp]
@@ -271,8 +297,8 @@ projects = ["archlinux/pacman"]
 type = "bugzilla"
 url = "https://bugs.gentoo.org"
 
-# Not covered because bugrep has no backend for them: Debian (debbugs) and
-# Rocky Linux / AlmaLinux (Mantis).
+# Not covered because bugrep has no backend for them: Rocky Linux /
+# AlmaLinux (Mantis).
 
 # --- Your own trackers ---------------------------------------------------
 # [trackers.redmine]

@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/ricardobranco777/bugrep/actions/workflows/ci.yml/badge.svg)](https://github.com/ricardobranco777/bugrep/actions/workflows/ci.yml)
 
-A CLI that searches Bugzilla, Jira, Redmine, GitHub, GitLab, Gitea/Forgejo
-and Launchpad issues through one interface. It searches every configured
-tracker at once by default, merging and sorting the results into one list.
+A CLI that searches Bugzilla, Jira, Redmine, GitHub, GitLab, Gitea/Forgejo,
+Launchpad and Debian BTS (Debbugs) issues through one interface. It searches
+every configured tracker at once by default, merging and sorting the results
+into one list.
 
 ## Install
 
@@ -104,12 +105,44 @@ orgs = ["someorg"]
 type = "launchpad"
 url = "https://api.launchpad.net/1.0"
 targets = ["ubuntu/+source/linux"]  # a distro, a distro source package, or a project; at least one is required
+
+[trackers.debian]
+type = "bts"                        # or "debbugs"; both share one implementation
+url = "https://bugs.debian.org"     # or a direct .../cgi-bin/soap.cgi endpoint
+user = "me@debian.org"              # optional: your email (resolves "me", default owner/maintainer scope, UDD)
+packages = ["src:linux"]            # optional: default package scope (binary name or "src:"-prefixed)
+udd = true                          # optional: also search UDD for packages you maintain/upload (requires user)
+# udd_ignore_sponsor = true         # optional: exclude sponsored/NMU uploads from UDD (default true)
+# ignore_pending = false            # optional: hide "pending-fixed" bugs from open searches
 ```
 
 bugrep never searches an entire GitHub/GitLab/Gitea/Forgejo instance or all
 of Launchpad — those backends require an explicit scope, as shown above.
 Bugzilla, Jira and Redmine have no such requirement, since they're normally
 one self-contained instance already.
+
+### Debian BTS (Debbugs)
+
+The `debbugs`/`bts` backend talks to a Debbugs instance's SOAP API
+(`cgi-bin/soap.cgi`), e.g. bugs.debian.org or debbugs.gnu.org. It's
+read-only and anonymous; `user` is your email address, used to resolve
+`--assignee me`/`--reporter me`, as the default owner/maintainer scope when
+no filter is given, and as the `email1` parameter for UDD queries.
+
+`-p` takes a binary package name or a `src:`-prefixed source package and
+covers both binary and source packages. With `udd = true`, bugs in every
+package you maintain or upload are included as well (sponsored/NMU uploads
+are excluded unless `udd_ignore_sponsor = false`). `--raw` accepts a
+`get_bugs` query string such as `--raw "package=apt&severity=serious&archive=both"`.
+
+An unfiltered search (no `-p`, `-a`, `-r`, `-l`, configured `packages`,
+`user` or `udd`) can't be sent to Debbugs as-is — `get_bugs` requires at
+least one selective key — so bugrep falls back to the newest 500 bugs and
+implicitly limits the search to bugs updated in the last 30 days, printing
+a warning. Pass `--since`/`--created-since` to choose your own window, or a
+filter to narrow the search server-side. Bug status records are hydrated in
+concurrent batches of 200 (`concurrency` workers), newest bugs first, so a
+`--timeout` keeps the newest results.
 
 ### Concurrent paging
 
@@ -144,8 +177,8 @@ bugrep warns if the config file is readable by anyone but you):
 
 GitHub, GitLab, Gitea/Forgejo, Bugzilla and Redmine all work anonymously
 against public data if no credential is configured (at a lower rate limit).
-Launchpad has no supported authentication in this version — it's always
-anonymous. Jira always requires credentials.
+Launchpad and Debbugs have no supported authentication in this version —
+they're always anonymous. Jira always requires credentials.
 
 ## Commands
 

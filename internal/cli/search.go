@@ -53,7 +53,7 @@ func newSearchCmd() *cobra.Command {
 	fs.StringVarP(&f.assignee, "assignee", "a", "", `assignee username, or "me"`)
 	fs.StringVarP(&f.reporter, "reporter", "r", "", `reporter username, or "me"`)
 	fs.StringSliceVarP(&f.labels, "label", "l", nil, "label/keyword/tag (repeatable)")
-	fs.StringVarP(&f.project, "project", "p", "", "Jira project, Bugzilla product, Redmine project, or a repo within a GitHub/GitLab tracker's scope")
+	fs.StringVarP(&f.project, "project", "p", "", "Jira project, Bugzilla product, Redmine project, Debbugs package, or a repo within a GitHub/GitLab tracker's scope")
 	fs.StringVar(&f.component, "component", "", "Bugzilla component / Jira component")
 	fs.StringVar(&f.since, "since", "", "updated since: YYYY-MM-DD or a duration like 2w, 3d, 12h")
 	fs.StringVar(&f.createdSince, "created-since", "", "created since: YYYY-MM-DD or a duration like 2w, 3d, 12h")
