@@ -16,9 +16,15 @@ import (
 	"unicode/utf8"
 )
 
-// maxSOAPBody bounds a SOAP response; get_status batches of statusBatchSize
-// bugs are a few hundred KB, so 64 MiB is generous headroom.
-const maxSOAPBody = 64 << 20
+const (
+	// maxSOAPBody bounds one SOAP XML response; get_status batches of
+	// statusBatchSize bugs are a few hundred KB, so 8 MiB is ample while
+	// keeping peak memory bounded with up to 16 concurrent workers + DOM.
+	maxSOAPBody = 8 << 20
+	// maxUDDBody bounds a single UDD JSON response across all maintained
+	// packages.
+	maxUDDBody = 64 << 20
+)
 
 // client talks to a Debbugs SOAP endpoint (cgi-bin/soap.cgi) and,
 // optionally, to a Debian UDD bugs search endpoint.
@@ -26,6 +32,19 @@ type client struct {
 	http    *http.Client
 	soapURL string // e.g. "https://bugs.debian.org/cgi-bin/soap.cgi"
 	uddURL  string // e.g. "https://udd.debian.org/bugs/"
+}
+
+// readBounded reads up to limit bytes from r and returns an explicit error
+// when the stream exceeds limit, instead of silently truncating mid-XML/JSON.
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d MiB limit", limit>>20)
+	}
+	return body, nil
 }
 
 // call POSTs one SOAP request and returns the response body. A non-2xx
@@ -46,9 +65,9 @@ func (c *client) call(ctx context.Context, method string, args []soapArg) ([]byt
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSOAPBody))
+	body, err := readBounded(resp.Body, maxSOAPBody)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("SOAP %s: %w", method, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		if fault := faultError(body); fault != nil {
@@ -155,9 +174,9 @@ func (c *client) uddBugs(ctx context.Context, email string, ignoreSponsor bool) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSOAPBody))
+	body, err := readBounded(resp.Body, maxUDDBody)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("UDD query: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("UDD query: %s: %s", resp.Status, htmlErrorMessage(body))

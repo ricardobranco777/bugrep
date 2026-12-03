@@ -110,8 +110,8 @@ targets = ["ubuntu/+source/linux"]  # a distro, a distro source package, or a pr
 type = "bts"                        # or "debbugs"; both share one implementation
 url = "https://bugs.debian.org"     # or a direct .../cgi-bin/soap.cgi endpoint
 user = "me@debian.org"              # optional: your email (resolves "me", default owner/maintainer scope, UDD)
-packages = ["src:linux"]            # optional: default package scope (binary name or "src:"-prefixed)
-udd = true                          # optional: also search UDD for packages you maintain/upload (requires user)
+# packages = ["src:linux"]          # optional: restrict searches to these packages (binary name or "src:"-prefixed)
+udd = true                          # optional: search UDD for packages you maintain/upload (when packages is unset; requires user)
 # udd_ignore_sponsor = true         # optional: exclude sponsored/NMU uploads from UDD (default true)
 # ignore_pending = false            # optional: hide "pending-fixed" bugs from open searches
 ```
@@ -127,13 +127,20 @@ The `debbugs`/`bts` backend talks to a Debbugs instance's SOAP API
 (`cgi-bin/soap.cgi`), e.g. bugs.debian.org or debbugs.gnu.org. It's
 read-only and anonymous; `user` is your email address, used to resolve
 `--assignee me`/`--reporter me`, as the default owner/maintainer scope when
-no filter is given, and as the `email1` parameter for UDD queries.
+no package or reporter filter is given, and as the `email1` parameter for
+UDD queries.
 
 `-p` takes a binary package name or a `src:`-prefixed source package and
-covers both binary and source packages. With `udd = true`, bugs in every
-package you maintain or upload are included as well (sponsored/NMU uploads
-are excluded unless `udd_ignore_sponsor = false`). `--raw` accepts a
-`get_bugs` query string such as `--raw "package=apt&severity=serious&archive=both"`.
+covers both binary and source packages. When `packages` is set in config,
+searches (including `-l` and `--raw`) stay within that package scope (a bare
+`-p linux` under `packages = ["src:linux"]` narrows to `src:linux` rather
+than widening to binary `linux`); when `packages` is unset and `udd = true`,
+open searches union `owner`/`maint` SOAP queries with UDD's view of every
+package you maintain or upload (sponsored/NMU uploads are excluded unless
+`udd_ignore_sponsor = false`). `--raw` accepts a `get_bugs` query string
+such as `--raw "package=apt&severity=serious&archive=both"` (`-p` can supply
+the package scope when `--raw` omits `package`/`src`/`affects`, and combining
+`-p` with a raw scope key is rejected since Debbugs ORs repeated keys).
 
 An unfiltered search (no `-p`, `-a`, `-r`, `-l`, configured `packages`,
 `user` or `udd`) can't be sent to Debbugs as-is — `get_bugs` requires at

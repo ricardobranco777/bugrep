@@ -100,8 +100,9 @@ func cartesian(base []soapKV, dims [][][]soapKV) [][]soapKV {
 }
 
 // rawPairs parses a --raw query ("package=apt&severity=serious") into
-// get_bugs pairs. Repeated values for a key become a SOAP string array,
-// which get_bugs ORs within the key; the "bugs" key takes integers.
+// get_bugs pairs, normalizing keys to lowercase. Repeated values for a key
+// become a SOAP string array, which get_bugs ORs within the key; the
+// "bugs" key takes integers.
 func rawPairs(raw string) ([]soapKV, error) {
 	vals, err := url.ParseQuery(raw)
 	if err != nil {
@@ -110,14 +111,19 @@ func rawPairs(raw string) ([]soapKV, error) {
 	if len(vals) == 0 {
 		return nil, errors.New("empty --raw query")
 	}
-	keys := make([]string, 0, len(vals))
-	for k := range vals {
+	norm := make(map[string][]string, len(vals))
+	for k, vs := range vals {
+		lk := strings.ToLower(k)
+		norm[lk] = append(norm[lk], vs...)
+	}
+	keys := make([]string, 0, len(norm))
+	for k := range norm {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	pairs := make([]soapKV, 0, len(keys))
 	for _, k := range keys {
-		vs := vals[k]
+		vs := norm[k]
 		if k == "bugs" {
 			ints := make([]int, 0, len(vs))
 			for _, v := range vs {
@@ -182,26 +188,40 @@ func (b *Backend) buildPlan(q core.Query) (searchPlan, error) {
 	}
 
 	var plan searchPlan
-	if b.udd && b.user != "" && q.Project == "" && q.Reporter == "" &&
+	// UDD discovers all open bugs in packages maintained/uploaded by b.user,
+	// so it only runs when no package scope (configured packages or -p) or
+	// reporter filter restricts the search.
+	if b.udd && b.user != "" && len(pkgs) == 0 && q.Reporter == "" &&
 		q.State != core.StateClosed && (q.Assignee == "" || q.Assignee == b.user) {
 		plan.udd = true
+	}
+
+	userQueries := func() [][]soapKV {
+		return [][]soapKV{
+			append(slices.Clone(base), soapKV{Key: "owner", Value: b.user}),
+			append(slices.Clone(base), soapKV{Key: "maint", Value: b.user}),
+		}
 	}
 
 	switch {
 	case len(dims) > 0:
 		plan.queries = cartesian(base, dims)
 	case q.Reporter != "" || len(q.Labels) > 0:
-		// submitter/tag are selective get_bugs keys on their own.
-		plan.queries = [][]soapKV{base}
-	case plan.udd:
-		// UDD alone discovers the user's maintained/uploaded packages.
+		// submitter/tag are selective get_bugs keys on their own; when a
+		// user is configured, still scope to their owned or maintained
+		// bugs (alongside UDD when enabled) unless -r explicitly asks for
+		// someone's reports.
+		if q.Reporter == "" && b.user != "" {
+			plan.queries = userQueries()
+		} else {
+			plan.queries = [][]soapKV{base}
+		}
 	case b.user != "":
 		// A configured user with no explicit scope defaults to their own
-		// bugs, like bugwarrior.
-		plan.queries = [][]soapKV{
-			append(slices.Clone(base), soapKV{Key: "owner", Value: b.user}),
-			append(slices.Clone(base), soapKV{Key: "maint", Value: b.user}),
-		}
+		// owner/maint bugs (unioned with UDD when plan.udd is true, like
+		// bugwarrior, so owned bugs outside maintained packages remain
+		// visible).
+		plan.queries = userQueries()
 	default:
 		// No selective key at all: get_bugs would die ("Need at least 1
 		// key to search by"), so fall back to the newest bugs.
@@ -212,44 +232,38 @@ func (b *Backend) buildPlan(q core.Query) (searchPlan, error) {
 
 // resolveProject narrows the search to q.Project, or to the configured
 // packages when no project is given. A project outside the configured
-// scope is an error.
+// scope is an error; a bare project matching a configured "src:X" scope is
+// mapped to "src:X" so it does not widen to binary package X.
 func (b *Backend) resolveProject(project string) ([]string, error) {
 	if project == "" {
 		return b.packages, nil
 	}
-	if len(b.packages) > 0 && !b.inScope(project) {
-		return nil, fmt.Errorf("project %q is outside this tracker's configured packages (%s)", project, strings.Join(b.packages, ", "))
+	if len(b.packages) > 0 {
+		if !b.inScope(project) {
+			return nil, fmt.Errorf("project %q is outside this tracker's configured packages (%s)", project, strings.Join(b.packages, ", "))
+		}
+		if !slices.Contains(b.packages, project) && slices.Contains(b.packages, "src:"+project) {
+			project = "src:" + project
+		}
 	}
 	return []string{project}, nil
 }
 
 // inScope reports whether a package selector (binary or "src:"-prefixed) is
-// covered by the configured packages: an exact match is always allowed, and
-// a configured "src:X" scope also covers bare "X" (its primary binary/source
-// name), whereas a configured binary "X" does not widen to "src:X".
+// covered by the configured packages: a bare name in b.packages covers both
+// binary and source (consistent with packageSelectors and -p), whereas a
+// configured "src:X" covers "src:X" and bare "X".
 func (b *Backend) inScope(pkg string) bool {
-	wantSrc := strings.HasPrefix(pkg, "src:")
+	if pkg == "" || pkg == "src:" {
+		return false
+	}
 	name := strings.TrimPrefix(pkg, "src:")
 	for _, p := range b.packages {
-		if p == pkg {
-			return true
-		}
-		if s, ok := strings.CutPrefix(p, "src:"); ok && !wantSrc && s == name {
+		if p == pkg || strings.TrimPrefix(p, "src:") == name {
 			return true
 		}
 	}
 	return false
-}
-
-// inRawScope checks whether a raw get_bugs key/value pair stays inside the
-// configured package scope.
-func (b *Backend) inRawScope(key, val string) bool {
-	switch key {
-	case "src":
-		return b.inScope("src:" + strings.TrimPrefix(val, "src:"))
-	default: // "package", "affects"
-		return b.inScope(val)
-	}
 }
 
 // rawScopeAlts builds the get_bugs scope alternatives for pkgs: binary
@@ -278,43 +292,47 @@ func rawScopeAlts(pkgs []string) [][]soapKV {
 	return alts
 }
 
-// enforceRawScope applies the configured package scope to a --raw query:
-// explicit package/src/affects values must be inside the scope, and when
-// the raw query has none the scope is added.
+// enforceRawScope applies the configured package scope (and any -p project)
+// to a --raw query: explicit package/src/affects values must be non-empty
+// and inside scope, combining -p with a raw package/src/affects key is
+// rejected rather than ignored or OR-widened via duplicate keys, and when
+// the raw query has no scope key the effective scope is added.
 func (b *Backend) enforceRawScope(pairs []soapKV, project string) ([][]soapKV, error) {
-	if len(b.packages) == 0 {
-		if project != "" {
-			return cartesian(pairs, [][][]soapKV{rawScopeAlts([]string{project})}), nil
+	var scopePkgs []string
+	if project != "" {
+		resolved, err := b.resolveProject(project)
+		if err != nil {
+			return nil, err
 		}
-		return [][]soapKV{pairs}, nil
+		scopePkgs = resolved
+	} else {
+		scopePkgs = b.packages
 	}
+
 	hasScopeKey := false
 	for _, kv := range pairs {
 		if kv.Key != "package" && kv.Key != "src" && kv.Key != "affects" {
 			continue
 		}
 		hasScopeKey = true
-		for _, v := range append([]string{kv.Value}, kv.Values...) {
-			if v != "" && !b.inRawScope(kv.Key, v) {
+		if project != "" {
+			return nil, fmt.Errorf("cannot combine -p %q with --raw %s=... (Debbugs ORs repeated keys)", project, kv.Key)
+		}
+		if len(b.packages) == 0 {
+			continue
+		}
+		vals := kv.Values
+		if len(vals) == 0 {
+			vals = []string{kv.Value}
+		}
+		for _, v := range vals {
+			if !b.inScope(v) {
 				return nil, fmt.Errorf("--raw value %s=%q is outside this tracker's configured packages (%s)", kv.Key, v, strings.Join(b.packages, ", "))
 			}
 		}
 	}
-	if project != "" {
-		if !b.inScope(project) {
-			return nil, fmt.Errorf("project %q is outside this tracker's configured packages (%s)", project, strings.Join(b.packages, ", "))
-		}
-		if !hasScopeKey {
-			// If project is bare "X" under a configured "src:X" scope,
-			// keep the "src:X" constraint rather than querying binary "X".
-			scopePkg := project
-			if !slices.Contains(b.packages, project) && slices.Contains(b.packages, "src:"+project) {
-				scopePkg = "src:" + project
-			}
-			return cartesian(pairs, [][][]soapKV{rawScopeAlts([]string{scopePkg})}), nil
-		}
-	} else if !hasScopeKey {
-		return cartesian(pairs, [][][]soapKV{rawScopeAlts(b.packages)}), nil
+	if !hasScopeKey && len(scopePkgs) > 0 {
+		return cartesian(pairs, [][][]soapKV{rawScopeAlts(scopePkgs)}), nil
 	}
 	return [][]soapKV{pairs}, nil
 }
@@ -328,10 +346,25 @@ func issueState(r bugReport) core.State {
 	return core.StateOpen
 }
 
-// updatedAt is a record's modification time: the later of last_modified
-// and log_modified.
+// createdAt is a record's creation time, or the zero Time if unset.
+func createdAt(r bugReport) time.Time {
+	if r.Date <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(r.Date, 0).UTC()
+}
+
+// updatedAt is a record's modification time (the later of last_modified and
+// log_modified, falling back to date), or the zero Time if all are unset.
 func updatedAt(r bugReport) time.Time {
-	return time.Unix(max(r.LastModified, r.LogModified), 0).UTC()
+	ts := max(r.LastModified, r.LogModified)
+	if ts <= 0 {
+		ts = r.Date
+	}
+	if ts <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(ts, 0).UTC()
 }
 
 // splitTags splits a Debbugs tag field (space- or comma-separated) into
@@ -397,11 +430,15 @@ func (b *Backend) keep(r bugReport, q core.Query) bool {
 	if q.Text != "" && !matchesText(r, q.Text) {
 		return false
 	}
-	if !q.CreatedSince.IsZero() && time.Unix(r.Date, 0).UTC().Before(q.CreatedSince) {
-		return false
+	if !q.CreatedSince.IsZero() {
+		if c := createdAt(r); !c.IsZero() && c.Before(q.CreatedSince) {
+			return false
+		}
 	}
-	if !q.UpdatedSince.IsZero() && updatedAt(r).Before(q.UpdatedSince) {
-		return false
+	if !q.UpdatedSince.IsZero() {
+		if u := updatedAt(r); !u.IsZero() && u.Before(q.UpdatedSince) {
+			return false
+		}
 	}
 	return true
 }

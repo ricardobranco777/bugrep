@@ -184,40 +184,50 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 	return issues, nil
 }
 
-// collectIDs runs every discovery query of the plan concurrently and
-// returns the unioned, deduplicated bug IDs, plus whether any discovery
-// query failed. A query that fails doesn't abort the others; Search only
-// fails when every query failed.
+// collectIDs runs every discovery query of the plan with bounded concurrency
+// (b.workers) and returns the unioned, deduplicated bug IDs, plus whether
+// any sub-query failed. Non-timeout sub-query failures are logged once as a
+// warning (matching gitlab/gitea/launchpad); timeout failures omit the extra
+// stderr line because Search surfaces them once via *core.IncompleteError.
+// Search only returns a hard error when every discovery query failed.
 func (b *Backend) collectIDs(ctx context.Context, plan searchPlan) ([]int, bool, error) {
+	var tasks []func(context.Context) ([]int, error)
+	for _, pairs := range plan.queries {
+		tasks = append(tasks, func(ctx context.Context) ([]int, error) { return b.client.getBugs(ctx, pairs) })
+	}
+	if plan.newest {
+		tasks = append(tasks, func(ctx context.Context) ([]int, error) { return b.client.newestBugs(ctx, unfilteredNewestCap) })
+	}
+	if plan.udd {
+		tasks = append(tasks, func(ctx context.Context) ([]int, error) { return b.client.uddBugs(ctx, b.user, b.uddIgnoreSponsor) })
+	}
+
 	type result struct {
 		ids []int
 		err error
 	}
-	n := len(plan.queries)
-	if plan.newest {
-		n++
-	}
-	if plan.udd {
-		n++
-	}
-	results := make(chan result, n)
+	results := make(chan result, len(tasks))
+	var mu sync.Mutex
+	next := 0
 	var wg sync.WaitGroup
-	run := func(fn func(context.Context) ([]int, error)) {
+	for range min(max(b.workers, 1), len(tasks)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ids, err := fn(ctx)
-			results <- result{ids, err}
+			for {
+				mu.Lock()
+				if next >= len(tasks) {
+					mu.Unlock()
+					return
+				}
+				fn := tasks[next]
+				next++
+				mu.Unlock()
+
+				ids, err := fn(ctx)
+				results <- result{ids, err}
+			}
 		}()
-	}
-	for _, pairs := range plan.queries {
-		run(func(ctx context.Context) ([]int, error) { return b.client.getBugs(ctx, pairs) })
-	}
-	if plan.newest {
-		run(func(ctx context.Context) ([]int, error) { return b.client.newestBugs(ctx, unfilteredNewestCap) })
-	}
-	if plan.udd {
-		run(func(ctx context.Context) ([]int, error) { return b.client.uddBugs(ctx, b.user, b.uddIgnoreSponsor) })
 	}
 	wg.Wait()
 	close(results)
@@ -237,11 +247,13 @@ func (b *Backend) collectIDs(ctx context.Context, plan searchPlan) ([]int, bool,
 			}
 		}
 	}
-	if len(errs) == n {
+	if len(errs) == len(tasks) {
 		return nil, false, errors.Join(errs...)
 	}
-	for _, err := range errs {
-		fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %v\n", b.name, err)
+	if !core.TimedOut(ctx) {
+		for _, err := range errs {
+			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: %v\n", b.name, err)
+		}
 	}
 	return ids, len(errs) > 0, nil
 }
@@ -251,7 +263,7 @@ func (b *Backend) collectIDs(ctx context.Context, plan searchPlan) ([]int, bool,
 // after a contiguous prefix of newest-first batches completed, it returns
 // those records together with the context error; Search turns that into an
 // *core.IncompleteError. Any non-timeout error cancels remaining batches
-// immediately.
+// immediately via WithCancelCause so the real failure cause is preserved.
 func (b *Backend) hydrate(ctx context.Context, ids []int) ([]bugReport, error) {
 	var batches [][]int
 	for start := 0; start < len(ids); start += statusBatchSize {
@@ -260,12 +272,11 @@ func (b *Backend) hydrate(ctx context.Context, ids []int) ([]bugReport, error) {
 
 	type outcome struct {
 		reports []bugReport
-		err     error
 		done    bool
 	}
 	outcomes := make([]outcome, len(batches))
-	hctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	hctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	// Workers pull the lowest unstarted batch index, so batches are
 	// processed newest-first (ids are sorted descending) and a timeout
@@ -288,22 +299,16 @@ func (b *Backend) hydrate(ctx context.Context, ids []int) ([]bugReport, error) {
 				mu.Unlock()
 
 				if hctx.Err() != nil {
-					if ctx.Err() != nil {
-						outcomes[i].err = ctx.Err()
-					} else {
-						outcomes[i].err = hctx.Err()
-					}
-					continue
+					return
 				}
 				m, err := b.client.getStatus(hctx, batches[i])
 				if err != nil {
 					if ctx.Err() != nil {
-						outcomes[i].err = ctx.Err()
+						cancel(ctx.Err())
 					} else {
-						outcomes[i].err = err
-						cancel() // abort sibling batches on hard failure
+						cancel(err) // first real cause wins; sibling batches stop
 					}
-					continue
+					return
 				}
 				for _, id := range batches[i] {
 					if r, ok := m[id]; ok {
@@ -317,26 +322,22 @@ func (b *Backend) hydrate(ctx context.Context, ids []int) ([]bugReport, error) {
 	wg.Wait()
 
 	var reports []bugReport
-	var firstErr error
-	gap := false
+	allDone := true
 	for _, o := range outcomes {
-		if o.err != nil && firstErr == nil {
-			firstErr = o.err
-		}
 		if !o.done {
-			gap = true
+			allDone = false
+			break
 		}
-		if !gap {
-			reports = append(reports, o.reports...)
-		}
+		reports = append(reports, o.reports...)
 	}
-	if firstErr == nil {
+	if allDone {
 		return reports, nil
 	}
+	cause := context.Cause(hctx)
 	if core.TimedOut(ctx) && len(reports) > 0 {
 		return reports, ctx.Err()
 	}
-	return nil, firstErr
+	return nil, cause
 }
 
 // toIssue converts a Debbugs status record into a core.Issue.
@@ -354,7 +355,7 @@ func (b *Backend) toIssue(r bugReport) core.Issue {
 		Reporter: r.Originator,
 		Labels:   splitTags(r.Tags),
 		Project:  r.Package,
-		Created:  time.Unix(r.Date, 0).UTC(),
+		Created:  createdAt(r),
 		Updated:  updatedAt(r),
 		URL:      b.webURL + "/cgi-bin/bugreport.cgi?bug=" + key,
 	}

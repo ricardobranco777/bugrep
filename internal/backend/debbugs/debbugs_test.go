@@ -239,9 +239,16 @@ func TestSearchUDD(t *testing.T) {
 		body := string(data)
 		w.Header().Set("Content-Type", "text/xml")
 		switch {
+		case strings.Contains(body, "<get_bugs"):
+			if strings.Contains(body, ">owner<") {
+				writeResponse(t, w, soapResponse("get_bugs", intArrayPayload([]int{302})))
+			} else {
+				writeResponse(t, w, soapResponse("get_bugs", intArrayPayload(nil)))
+			}
 		case strings.Contains(body, "<get_status"):
 			writeResponse(t, w, soapResponse("get_status", statusPayload(map[int]string{
-				301: `<subject>udd-found bug</subject><pending>pending</pending><package>mypkg</package><date>1700000000</date><last_modified>1700000100</last_modified>`,
+				301: `<subject>udd-found bug</subject><pending>pending</pending><package>mypkg</package><date>1700000000</date><last_modified>1700000200</last_modified>`,
+				302: `<subject>owned bug outside udd</subject><pending>pending</pending><package>otherpkg</package><owner>me@debian.org</owner><date>1700000000</date><last_modified>1700000100</last_modified>`,
 			})))
 		default:
 			t.Errorf("unexpected SOAP call: %s", body)
@@ -259,7 +266,7 @@ func TestSearchUDD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(issues) != 1 || issues[0].Key != "301" || issues[0].Title != "udd-found bug" {
+	if len(issues) != 2 || issues[0].Key != "302" || issues[1].Key != "301" {
 		t.Fatalf("issues: %+v", issues)
 	}
 	if !sponsorChecked.Load() {
@@ -453,6 +460,117 @@ func TestSearchDiscoveryTimeoutIncomplete(t *testing.T) {
 	var inc *core.IncompleteError
 	if !errors.As(err, &inc) {
 		t.Fatalf("expected *core.IncompleteError on partial discovery timeout, got %v", err)
+	}
+}
+
+func TestSearchPartialDiscoveryNonTimeoutWarnsOnce(t *testing.T) {
+	srv := newTestServer(t, func(method, body string, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		switch method {
+		case "get_bugs":
+			if strings.Contains(body, ">owner<") {
+				writeResponse(t, w, soapResponse("get_bugs", intArrayPayload([]int{101})))
+				return
+			}
+			// Non-timeout failure on maint query (400 avoids retry backoff).
+			w.WriteHeader(http.StatusBadRequest)
+			writeResponse(t, w, `bad request`)
+		case "get_status":
+			writeResponse(t, w, soapResponse("get_status", statusPayload(map[int]string{
+				101: `<subject>owned bug</subject><pending>pending</pending><package>apt</package>`,
+			})))
+		}
+	})
+
+	b := newTestBackend(srv)
+	b.user = "me@debian.org"
+	// Non-timeout partial discovery warns once to stderr and returns
+	// surviving results without wrapping in IncompleteError (which would
+	// print a second warning and exit 2 without a deadline hit).
+	issues, err := b.Search(context.Background(), core.Query{State: core.StateOpen})
+	if err != nil {
+		t.Fatalf("expected nil error for non-timeout partial discovery, got %v", err)
+	}
+	if len(issues) != 1 || issues[0].Key != "101" {
+		t.Fatalf("expected surviving discovery results, got %+v", issues)
+	}
+}
+
+func TestCollectIDsRespectsConcurrency(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	srv := newTestServer(t, func(method, _ string, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		switch method {
+		case "get_bugs":
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			inFlight.Add(-1)
+			writeResponse(t, w, soapResponse("get_bugs", intArrayPayload([]int{1})))
+		case "get_status":
+			writeResponse(t, w, soapResponse("get_status", statusPayload(map[int]string{
+				1: `<subject>s</subject><pending>pending</pending><package>apt</package>`,
+			})))
+		}
+	})
+
+	b := newTestBackend(srv)
+	b.workers = 1
+	// Project + Assignee fans out to 6 discovery queries; workers=1 must serialize them.
+	if _, err := b.Search(context.Background(), core.Query{State: core.StateOpen, Project: "apt", Assignee: "dev@debian.org"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected max 1 in-flight discovery call with concurrency=1, got %d", got)
+	}
+}
+
+func TestHydratePreservesRealErrorOverCanceled(t *testing.T) {
+	ids := make([]int, 0, statusBatchSize+1)
+	for i := 1; i <= statusBatchSize+1; i++ {
+		ids = append(ids, i)
+	}
+	startedBatch0 := make(chan struct{})
+	srv := newTestServer(t, func(method, body string, w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		switch method {
+		case "get_bugs":
+			writeResponse(t, w, soapResponse("get_bugs", intArrayPayload(ids)))
+		case "get_status":
+			// Batch 0 contains the highest ID (statusBatchSize+1); block it
+			// until batch 1 triggers a real SOAP fault and cancels hctx.
+			if strings.Contains(body, fmt.Sprintf(">%d</item>", statusBatchSize+1)) {
+				close(startedBatch0)
+				<-r.Context().Done()
+				return
+			}
+			<-startedBatch0
+			w.WriteHeader(http.StatusBadRequest)
+			writeResponse(t, w, `<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>Server</faultcode><faultstring>boom</faultstring></soap:Fault></soap:Body></soap:Envelope>`)
+		}
+	})
+
+	b := newTestBackend(srv)
+	b.workers = 2
+	_, err := b.Search(context.Background(), core.Query{State: core.StateOpen, Reporter: "sub@example.org"})
+	if err == nil || !strings.Contains(err.Error(), "boom") || errors.Is(err, context.Canceled) {
+		t.Fatalf("expected real SOAP fault 'boom', got %v", err)
+	}
+}
+
+func TestReadBoundedRejectsOversized(t *testing.T) {
+	_, err := readBounded(strings.NewReader("123456"), 5)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+	got, err := readBounded(strings.NewReader("12345"), 5)
+	if err != nil || string(got) != "12345" {
+		t.Fatalf("got %q, err %v", got, err)
 	}
 }
 

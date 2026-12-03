@@ -85,9 +85,9 @@ func TestBuildPlanProjectNarrowsConfiguredScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// "linux" normalizes into the src:linux scope; as a bare name it is
-	// queried as package, source and affects.
-	if len(plan.queries) != 3 {
+	// Bare "linux" under configured "src:linux" maps to "src:linux" (src +
+	// affects only, without widening to binary package=linux).
+	if len(plan.queries) != 2 || plan.queries[0][1].Key != "src" || plan.queries[1][1].Key != "affects" {
 		t.Fatalf("plan: %+v", plan)
 	}
 }
@@ -184,6 +184,28 @@ func TestBuildPlanSelectiveBase(t *testing.T) {
 	if q[1].Key != "submitter" || q[2].Key != "tag" || q[2].Values[0] != "patch" {
 		t.Errorf("query: %v", q)
 	}
+
+	// With a configured user (no UDD), -l alone preserves the user's
+	// owner/maint default scope instead of searching the whole BTS.
+	b = testBackend(nil, "me@debian.org")
+	plan, err = b.buildPlan(core.Query{State: core.StateOpen, Labels: []string{"patch"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.queries) != 2 || plan.queries[0][1].Key != "tag" || plan.queries[0][2].Key != "owner" || plan.queries[1][2].Key != "maint" {
+		t.Errorf("label with user scope: %v", plan.queries)
+	}
+
+	// With UDD enabled (and no package scope), -l combines with both UDD and
+	// owner/maint so owned bugs outside maintained packages remain visible.
+	b.udd = true
+	plan, err = b.buildPlan(core.Query{State: core.StateOpen, Labels: []string{"patch"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.udd || len(plan.queries) != 2 || plan.queries[0][2].Key != "owner" || plan.queries[1][2].Key != "maint" {
+		t.Errorf("label with UDD scope: %+v", plan)
+	}
 }
 
 func TestBuildPlanUDD(t *testing.T) {
@@ -193,7 +215,8 @@ func TestBuildPlanUDD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !plan.udd || plan.newest || len(plan.queries) != 0 {
+	if !plan.udd || plan.newest || len(plan.queries) != 2 ||
+		plan.queries[0][1].Key != "owner" || plan.queries[1][1].Key != "maint" {
 		t.Fatalf("plan: %+v", plan)
 	}
 
@@ -223,33 +246,34 @@ func TestBuildPlanUDD(t *testing.T) {
 		t.Fatalf("plan with -s closed: %+v", plan)
 	}
 
-	// Configured packages (without -p) keep UDD alongside.
+	// Configured packages restrict the tracker's scope, so UDD must not run
+	// outside them.
 	b.packages = []string{"apt"}
 	plan, err = b.buildPlan(core.Query{State: core.StateOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !plan.udd || len(plan.queries) != 3 {
+	if plan.udd || len(plan.queries) != 3 {
 		t.Fatalf("plan with configured packages: %+v", plan)
 	}
 }
 
 func TestRawPairs(t *testing.T) {
-	pairs, err := rawPairs("package=apt&severity=serious&severity=grave&bugs=123&bugs=456&archive=both")
+	pairs, err := rawPairs("Package=apt&SEVERITY=serious&severity=grave&BUGS=123&bugs=456&archive=both")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// keys are sorted: archive, bugs, package, severity
+	// keys are lowercased and sorted: archive, bugs, package, severity
 	if len(pairs) != 4 {
 		t.Fatalf("pairs: %v", pairs)
 	}
-	if pairs[1].Key != "bugs" || len(pairs[1].Ints) != 2 || pairs[1].Ints[1] != 456 {
+	if pairs[1].Key != "bugs" || len(pairs[1].Ints) != 2 || pairs[1].Ints[0] != 123 || pairs[1].Ints[1] != 456 {
 		t.Errorf("bugs pair: %+v", pairs[1])
 	}
 	if pairs[2].Key != "package" || pairs[2].Value != "apt" {
 		t.Errorf("package pair: %+v", pairs[2])
 	}
-	if pairs[3].Key != "severity" || strings.Join(pairs[3].Values, ",") != "serious,grave" {
+	if pairs[3].Key != "severity" || len(pairs[3].Values) != 2 {
 		t.Errorf("severity pair: %+v", pairs[3])
 	}
 }
@@ -278,7 +302,7 @@ func TestEnforceRawScope(t *testing.T) {
 		t.Errorf("queries: %v", queries)
 	}
 
-	// In-scope values pass, preserving binary vs. source distinction.
+	// In-scope values pass, matching -p's binary/source coverage.
 	queries, err = b.enforceRawScope([]soapKV{{Key: "src", Value: "linux"}}, "")
 	if err != nil || len(queries) != 1 {
 		t.Errorf("in-scope src: %v %v", queries, err)
@@ -287,9 +311,9 @@ func TestEnforceRawScope(t *testing.T) {
 	if err != nil || len(queries) != 1 {
 		t.Errorf("in-scope bare under src: %v %v", queries, err)
 	}
-	// Binary "apt" in config must not widen to src=apt.
-	if _, err := b.enforceRawScope([]soapKV{{Key: "src", Value: "apt"}}, ""); err == nil {
-		t.Error("expected error when widening binary scope to src")
+	queries, err = b.enforceRawScope([]soapKV{{Key: "src", Value: "apt"}}, "")
+	if err != nil || len(queries) != 1 {
+		t.Errorf("in-scope src under bare: %v %v", queries, err)
 	}
 
 	// Narrowing via -p linux under configured src:linux preserves src=linux.
@@ -301,15 +325,26 @@ func TestEnforceRawScope(t *testing.T) {
 		t.Errorf("narrowed queries: %v", queries)
 	}
 
-	// Out-of-scope values and projects are rejected.
+	// Out-of-scope, empty, or conflicting (-p + raw scope key) values are rejected.
 	if _, err := b.enforceRawScope([]soapKV{{Key: "package", Value: "nope"}}, ""); err == nil {
 		t.Error("expected error for out-of-scope package")
+	}
+	if _, err := b.enforceRawScope([]soapKV{{Key: "package", Value: ""}}, ""); err == nil {
+		t.Error("expected error for empty raw package value")
+	}
+	if _, err := b.enforceRawScope([]soapKV{{Key: "src", Value: "src:"}}, ""); err == nil {
+		t.Error("expected error for empty src: prefix")
+	}
+	if _, err := b.enforceRawScope([]soapKV{{Key: "package", Value: "linux"}}, "apt"); err == nil {
+		t.Error("expected error when combining -p with --raw package=...")
 	}
 	if _, err := b.enforceRawScope([]soapKV{{Key: "severity", Value: "serious"}}, "nope"); err == nil {
 		t.Error("expected error for out-of-scope project")
 	}
 
-	// Without configured packages, -p src:apt becomes src=apt (not package=apt).
+	// Without configured packages, -p src:apt becomes src=apt (not package=apt),
+	// and combining -p with a raw scope key is still rejected instead of emitting
+	// duplicate ORed keys.
 	b = testBackend(nil, "")
 	queries, err = b.enforceRawScope([]soapKV{{Key: "severity", Value: "serious"}}, "src:apt")
 	if err != nil {
@@ -317,6 +352,9 @@ func TestEnforceRawScope(t *testing.T) {
 	}
 	if len(queries) != 1 || len(queries[0]) != 2 || queries[0][1].Key != "src" || queries[0][1].Value != "apt" {
 		t.Errorf("queries: %v", queries)
+	}
+	if _, err := b.enforceRawScope([]soapKV{{Key: "package", Value: "foo"}}, "bar"); err == nil {
+		t.Error("expected error when combining -p with --raw package=... without configured scope")
 	}
 }
 
@@ -400,6 +438,15 @@ func TestKeepTimestamps(t *testing.T) {
 	}
 	if !b.keep(r, core.Query{State: core.StateAll, UpdatedSince: now.Add(-48 * time.Hour)}) {
 		t.Error("fresh bug dropped by UpdatedSince")
+	}
+
+	// Missing timestamps stay zero and are not dropped by --since/--created-since.
+	zero := bugReport{}
+	if !createdAt(zero).IsZero() || !updatedAt(zero).IsZero() {
+		t.Errorf("expected zero timestamps for unset epochs, got %v / %v", createdAt(zero), updatedAt(zero))
+	}
+	if !b.keep(zero, core.Query{State: core.StateAll, CreatedSince: now, UpdatedSince: now}) {
+		t.Error("record without timestamps dropped by since filters")
 	}
 }
 

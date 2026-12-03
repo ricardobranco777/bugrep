@@ -74,12 +74,12 @@ type TrackerConfig struct {
 	// Per-instance default filters, e.g. {product = "Fedora"}.
 	Defaults map[string]string `toml:"defaults"`
 
-	// Concurrency is how many result pages (or Debbugs get_status batches)
-	// are fetched from this instance at once (1 disables concurrent
-	// fetching; 0 means paging.DefaultWorkers). It applies to Debbugs/BTS
-	// and to backends whose API reports the total number of matches:
-	// Bugzilla (Red Hat's fork), Gitea/Forgejo, GitLab, Redmine and Jira
-	// Server/Data Center. It is ignored elsewhere.
+	// Concurrency is how many result pages (or Debbugs discovery /
+	// get_status requests) are fetched from this instance at once (1
+	// disables concurrent fetching; 0 means paging.DefaultWorkers). It
+	// applies to Debbugs/BTS and to backends whose API reports the total
+	// number of matches: Bugzilla (Red Hat's fork), Gitea/Forgejo, GitLab,
+	// Redmine and Jira Server/Data Center. It is ignored elsewhere.
 	Concurrency int `toml:"concurrency"`
 }
 
@@ -261,14 +261,13 @@ url = "https://bugzilla.suse.com"
 # flavor = "server"
 # token_env = "SUSE_JIRA_TOKEN"
 
-
-# --- Debian       -------------------------------------------------------
+# --- Debian family -------------------------------------------------------
 # [trackers.debian]
 # type = "bts"                            # or "debbugs"; both share one implementation
 # url = "https://bugs.debian.org"         # or a direct .../cgi-bin/soap.cgi endpoint
 # user = "me@debian.org"                  # your email: resolves "me", scopes searches to you, enables UDD
 # packages = ["src:linux"]                # optional default package scope (binary name or "src:"-prefixed)
-# udd = true                              # also search UDD for packages you maintain/upload (requires user)
+# udd = true                              # search UDD for packages you maintain/upload (when packages is unset; requires user)
 # udd_ignore_sponsor = true               # exclude sponsored/NMU uploads from UDD results (default true)
 # ignore_pending = false                  # hide "pending-fixed" bugs from open searches
 
@@ -298,15 +297,14 @@ projects = ["archlinux/pacman"]
 type = "bugzilla"
 url = "https://bugs.gentoo.org"
 
-# Not covered because bugrep has no backend for them: Debian (debbugs) and
-# Rocky Linux / AlmaLinux (Mantis).
+# Not covered because bugrep has no backend for them: Rocky Linux /
+# AlmaLinux (Mantis).
 
 # --- Your own trackers ---------------------------------------------------
 # [trackers.redmine]
 # type = "redmine"
 # url = "https://redmine.example.org"
 # api_key_env = "REDMINE_API_KEY"
-
 `
 
 // WriteStarter writes StarterTemplate to path, creating parent directories
