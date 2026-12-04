@@ -144,12 +144,16 @@ the package scope when `--raw` omits `package`/`src`/`affects`, and combining
 
 An unfiltered search (no `-p`, `-a`, `-r`, `-l`, configured `packages`,
 `user` or `udd`) can't be sent to Debbugs as-is — `get_bugs` requires at
-least one selective key — so bugrep falls back to the newest 500 bugs and
-implicitly limits the search to bugs updated in the last 30 days, printing
-a warning. Pass `--since`/`--created-since` to choose your own window, or a
-filter to narrow the search server-side. Bug status records are hydrated in
-concurrent batches of 200 (`concurrency` workers), newest bugs first, so a
-`--timeout` keeps the newest results.
+least one selective key — so bugrep always warns and inspects only the
+newest 500 bugs (defaulting to those updated in the last 30 days unless
+`--since`/`--created-since` is given); pass a selective filter to search
+older bugs. Discovery sub-queries and `get_status` batches (200 bugs each)
+run up to `concurrency` requests in parallel, newest bugs first, so a
+`--timeout` keeps the newest results. As with GitLab, Gitea/Forgejo and
+Launchpad fan-out searches, if one discovery sub-query fails for a
+non-timeout reason while others succeed, bugrep logs a warning to `stderr`
+and returns the surviving results (exiting 0; only `--timeout` triggers
+exit status 2, or exit 1 when every discovery query fails).
 
 Example searches against bugs.debian.org (tracker named `debian`):
 

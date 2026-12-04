@@ -112,7 +112,7 @@ func (b *Backend) Check(ctx context.Context) error {
 		return err
 	}
 	if b.udd {
-		if _, err := b.client.uddBugs(ctx, b.user, b.uddIgnoreSponsor); err != nil {
+		if err := b.client.uddCheck(ctx); err != nil {
 			return fmt.Errorf("UDD check: %w", err)
 		}
 	}
@@ -141,9 +141,13 @@ func (b *Backend) Search(ctx context.Context, q core.Query) ([]core.Issue, error
 		return nil, err
 	}
 
-	if plan.newest && q.UpdatedSince.IsZero() && q.CreatedSince.IsZero() {
-		q.UpdatedSince = time.Now().AddDate(0, 0, -30)
-		fmt.Fprintf(os.Stderr, "bugrep: warning: %s: unfiltered debbugs search limited to newest %d bugs updated in the last 30d; pass -p, -a, -r, -l, or --since to narrow or adjust\n", b.name, unfilteredNewestCap)
+	if plan.newest {
+		if q.UpdatedSince.IsZero() && q.CreatedSince.IsZero() {
+			q.UpdatedSince = time.Now().AddDate(0, 0, -30)
+			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: unfiltered debbugs search limited to newest %d bugs updated in the last 30d; pass -p, -a, -r, -l, or --since to narrow or adjust\n", b.name, unfilteredNewestCap)
+		} else {
+			fmt.Fprintf(os.Stderr, "bugrep: warning: %s: unfiltered debbugs search inspects only the newest %d bugs; pass -p, -a, -r, or -l to search older bugs\n", b.name, unfilteredNewestCap)
+		}
 	}
 
 	ids, partialDiscovery, err := b.collectIDs(ctx, plan)

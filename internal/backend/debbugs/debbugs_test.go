@@ -672,24 +672,39 @@ func TestCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A SOAP fault (delivered with HTTP 500, per SOAP 1.1) is reported.
+	// A SOAP fault (delivered with HTTP 500, per SOAP 1.1) is reported
+	// immediately without retryTransport burning 5xx retries on it.
+	var faultHits atomic.Int32
 	faultSrv := newTestServer(t, func(_ string, _ string, w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/xml")
+		faultHits.Add(1)
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
 		writeResponse(t, w, `<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>Server</faultcode><faultstring>broken</faultstring></soap:Fault></soap:Body></soap:Envelope>`)
 	})
-	if err := newTestBackend(faultSrv).Check(context.Background()); err == nil || !strings.Contains(err.Error(), "broken") {
+	faultBackend := newTestBackend(faultSrv)
+	faultBackend.client.http = httpx.NewClient(httpx.Options{MaxRetries: 3, Timeout: 5 * time.Second})
+	if err := faultBackend.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "broken") {
 		t.Fatalf("expected fault error, got %v", err)
 	}
+	if got := faultHits.Load(); got != 1 {
+		t.Errorf("SOAP 500 Fault should not be retried: got %d requests, want 1", got)
+	}
 
-	// An HTML gateway error page reports its title.
+	// Transient non-Fault 503 HTML errors ARE still retried by retryTransport.
+	var htmlHits atomic.Int32
 	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		htmlHits.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		writeResponse(t, w, `<html><head><title>503 Service Unavailable</title></head></html>`)
 	}))
 	t.Cleanup(htmlSrv.Close)
-	if err := newTestBackend(htmlSrv).Check(context.Background()); err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
+	htmlBackend := newTestBackend(htmlSrv)
+	htmlBackend.client.http = httpx.NewClient(httpx.Options{MaxRetries: 1, Timeout: 5 * time.Second})
+	if err := htmlBackend.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
 		t.Fatalf("expected HTML error, got %v", err)
+	}
+	if got := htmlHits.Load(); got != 2 {
+		t.Errorf("transient 503 should be retried once: got %d requests, want 2", got)
 	}
 }
 
@@ -698,8 +713,10 @@ func TestCheckUDD(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/bugs/", func(w http.ResponseWriter, r *http.Request) {
 		uddHit.Store(true)
-		if r.URL.Query().Get("email1") != "me@debian.org" {
-			t.Errorf("UDD query: %s", r.URL.RawQuery)
+		// Check uses a lightweight probe (empty email1) rather than
+		// downloading the user's entire maintained-package bug list.
+		if got := r.URL.Query().Get("email1"); got != "" {
+			t.Errorf("expected empty email1 probe in Check, got %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		writeResponse(t, w, `[]`)

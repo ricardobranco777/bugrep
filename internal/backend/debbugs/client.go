@@ -144,6 +144,13 @@ type uddBug struct {
 	ID int `json:"id"`
 }
 
+// uddCheck verifies connectivity to the UDD bugs endpoint and its JSON
+// schema without transferring the user's full maintained-package bug list.
+func (c *client) uddCheck(ctx context.Context) error {
+	_, err := c.uddBugs(ctx, "", false)
+	return err
+}
+
 // uddBugs queries the Ultimate Debian Database bugs search for bugs in
 // packages where email is Maintainer or Uploader (the DMD view), returning
 // their bug IDs. Sponsored/NMU uploads are excluded when ignoreSponsor is
