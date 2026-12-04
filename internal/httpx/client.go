@@ -99,6 +99,11 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
 			return resp, nil
 		}
+		if resp.StatusCode == http.StatusInternalServerError && isSOAPFault(resp) {
+			// SOAP 1.1 delivers application-level faults (e.g. an invalid
+			// query key) with HTTP 500; retrying cannot make them succeed.
+			return resp, nil
+		}
 
 		wait := retryDelay(resp, attempt)
 		_ = resp.Body.Close()
@@ -120,6 +125,24 @@ func retryDelay(resp *http.Response, attempt int) time.Duration {
 	base := time.Duration(1<<attempt) * 250 * time.Millisecond
 	jitter := time.Duration(rand.Int64N(int64(base) / 2))
 	return base + jitter
+}
+
+// isSOAPFault reports whether an HTTP 500 response carries a SOAP Fault
+// envelope, restoring resp.Body so the caller can still parse the fault.
+func isSOAPFault(resp *http.Response) bool {
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "xml") {
+		return false
+	}
+	const sniffCap = 64 << 10
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, sniffCap))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: io.MultiReader(bytes.NewReader(buf), resp.Body),
+		Closer: resp.Body,
+	}
+	return err == nil && (bytes.Contains(buf, []byte(":Fault")) || bytes.Contains(buf, []byte("<Fault")))
 }
 
 // redactedHeaders lists the headers that carry credentials across the
